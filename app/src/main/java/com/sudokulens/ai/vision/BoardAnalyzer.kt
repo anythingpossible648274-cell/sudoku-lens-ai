@@ -6,10 +6,11 @@ import com.sudokulens.ai.data.AppSettings
 import com.sudokulens.ai.model.DetectedBoard
 import com.sudokulens.ai.model.ReaderMode
 import com.sudokulens.ai.model.SolveOutcome
+import com.sudokulens.ai.model.SudokuLayout
 import com.sudokulens.ai.solver.SudokuSolver
 
 /**
- * Orchestrates board detection & solving across AI Vision (Gemini / Custom Server)
+ * Orchestrates multi-variant board detection & solving across AI Vision (Gemini / Custom Server)
  * and Offline ML Kit OCR, always verifying mathematically with SudokuSolver.
  */
 object BoardAnalyzer {
@@ -23,44 +24,55 @@ object BoardAnalyzer {
     fun analyzeAndSolve(
         screenshot: Bitmap,
         settings: AppSettings,
-        manualBounds: RectF?
+        manualBounds: RectF?,
+        forcedLayout: SudokuLayout? = null
     ): AnalysisResult {
         return when (settings.readerMode) {
             ReaderMode.GEMINI_AI -> runSingle(
-                reader = { GeminiVisionReader.readWithGemini(screenshot, settings, manualBounds) },
+                reader = { GeminiVisionReader.readWithGemini(screenshot, settings, manualBounds, forcedLayout) },
+                forcedLayout = forcedLayout,
                 fallbackNote = "Gemini AI failed"
             )
             ReaderMode.CUSTOM_SERVER -> runSingle(
-                reader = { GeminiVisionReader.readWithCustomServer(screenshot, settings, manualBounds) },
+                reader = { GeminiVisionReader.readWithCustomServer(screenshot, settings, manualBounds, forcedLayout) },
+                forcedLayout = forcedLayout,
                 fallbackNote = "Custom Server failed"
             )
             ReaderMode.ON_DEVICE -> runSingle(
-                reader = { MlKitBoardReader.readBoard(screenshot, manualBounds) },
+                reader = { MlKitBoardReader.readBoard(screenshot, manualBounds, forcedLayout) },
+                forcedLayout = forcedLayout,
                 fallbackNote = "Offline OCR failed"
             )
-            ReaderMode.AUTO -> runAuto(screenshot, settings, manualBounds)
+            ReaderMode.AUTO -> runAuto(screenshot, settings, manualBounds, forcedLayout)
         }
     }
 
     private fun runAuto(
         screenshot: Bitmap,
         settings: AppSettings,
-        manualBounds: RectF?
+        manualBounds: RectF?,
+        forcedLayout: SudokuLayout?
     ): AnalysisResult {
         var bestBoard: DetectedBoard? = null
         var bestOutcome: SolveOutcome? = null
         var lastError = ""
+        val allowOrientFallback = forcedLayout == null
 
         // 1) Try Custom Server first if configured
         if (settings.customEndpointUrl.isNotEmpty()) {
-            val res = GeminiVisionReader.readWithCustomServer(screenshot, settings, manualBounds)
+            val res = GeminiVisionReader.readWithCustomServer(screenshot, settings, manualBounds, forcedLayout)
             if (res.isSuccess) {
                 val b = res.getOrThrow()
-                val outcome = SudokuSolver.solve(b.grid)
+                val (resolvedLayout, outcome) = SudokuSolver.resolveBestLayout(b.grid, b.layout, allowOrientFallback)
+                val resolvedBoard = if (resolvedLayout != b.layout) b.copy(layout = resolvedLayout) else b
                 if (outcome.success) {
-                    return AnalysisResult(b, outcome, "Solved via Custom Server AI (${outcome.elapsedMs}ms)")
+                    return AnalysisResult(
+                        resolvedBoard,
+                        outcome,
+                        "Solved ${resolvedLayout.shortLabel} via Custom Server AI (${outcome.elapsedMs}ms)"
+                    )
                 }
-                bestBoard = b
+                bestBoard = resolvedBoard
                 bestOutcome = outcome
             } else {
                 lastError = res.exceptionOrNull()?.message.orEmpty()
@@ -69,15 +81,20 @@ object BoardAnalyzer {
 
         // 2) Try Gemini Vision AI if key is configured
         if (settings.geminiApiKey.isNotEmpty()) {
-            val res = GeminiVisionReader.readWithGemini(screenshot, settings, manualBounds)
+            val res = GeminiVisionReader.readWithGemini(screenshot, settings, manualBounds, forcedLayout)
             if (res.isSuccess) {
                 val b = res.getOrThrow()
-                val outcome = SudokuSolver.solve(b.grid)
+                val (resolvedLayout, outcome) = SudokuSolver.resolveBestLayout(b.grid, b.layout, allowOrientFallback)
+                val resolvedBoard = if (resolvedLayout != b.layout) b.copy(layout = resolvedLayout) else b
                 if (outcome.success) {
-                    return AnalysisResult(b, outcome, "Solved via ${b.source} (${outcome.elapsedMs}ms)")
+                    return AnalysisResult(
+                        resolvedBoard,
+                        outcome,
+                        "Solved ${resolvedLayout.shortLabel} via ${resolvedBoard.source} (${outcome.elapsedMs}ms)"
+                    )
                 }
-                if (bestBoard == null || b.clueCount > bestBoard.clueCount) {
-                    bestBoard = b
+                if (bestBoard == null || resolvedBoard.clueCount > bestBoard.clueCount) {
+                    bestBoard = resolvedBoard
                     bestOutcome = outcome
                 }
             } else {
@@ -86,20 +103,25 @@ object BoardAnalyzer {
         }
 
         // 3) Fallback to Offline On-Device ML Kit OCR
-        val mlRes = MlKitBoardReader.readBoard(screenshot, manualBounds)
+        val mlRes = MlKitBoardReader.readBoard(screenshot, manualBounds, forcedLayout)
         if (mlRes.isSuccess) {
             val b = mlRes.getOrThrow()
-            val outcome = SudokuSolver.solve(b.grid)
+            val (resolvedLayout, outcome) = SudokuSolver.resolveBestLayout(b.grid, b.layout, allowOrientFallback)
+            val resolvedBoard = if (resolvedLayout != b.layout) b.copy(layout = resolvedLayout) else b
             if (outcome.success) {
                 val label = if (bestBoard != null || lastError.isNotEmpty()) {
-                    "${b.source} fallback"
+                    "${resolvedBoard.source} fallback"
                 } else {
-                    b.source
+                    resolvedBoard.source
                 }
-                return AnalysisResult(b, outcome, "Solved via $label (${outcome.elapsedMs}ms)")
+                return AnalysisResult(
+                    resolvedBoard,
+                    outcome,
+                    "Solved ${resolvedLayout.shortLabel} via $label (${outcome.elapsedMs}ms)"
+                )
             }
             if (bestBoard == null) {
-                bestBoard = b
+                bestBoard = resolvedBoard
                 bestOutcome = outcome
             }
         } else if (lastError.isEmpty()) {
@@ -110,7 +132,7 @@ object BoardAnalyzer {
             AnalysisResult(
                 bestBoard,
                 bestOutcome,
-                bestOutcome.errorMessage ?: "Board read, please tap Edit to fix a misread digit."
+                bestOutcome.errorMessage ?: "Board read (${bestBoard.layout.label}), tap Edit to fix a misread digit."
             )
         } else {
             AnalysisResult(
@@ -123,6 +145,7 @@ object BoardAnalyzer {
 
     private fun runSingle(
         reader: () -> Result<DetectedBoard>,
+        forcedLayout: SudokuLayout?,
         fallbackNote: String
     ): AnalysisResult {
         val res = reader()
@@ -130,12 +153,17 @@ object BoardAnalyzer {
             return AnalysisResult(null, null, res.exceptionOrNull()?.message ?: fallbackNote)
         }
         val board = res.getOrThrow()
-        val outcome = SudokuSolver.solve(board.grid)
+        val (resolvedLayout, outcome) = SudokuSolver.resolveBestLayout(
+            board.grid,
+            board.layout,
+            allowOrientationFallback = forcedLayout == null
+        )
+        val resolvedBoard = if (resolvedLayout != board.layout) board.copy(layout = resolvedLayout) else board
         val note = if (outcome.success) {
-            "Solved via ${board.source} (${outcome.elapsedMs}ms)"
+            "Solved ${resolvedLayout.shortLabel} via ${resolvedBoard.source} (${outcome.elapsedMs}ms)"
         } else {
-            outcome.errorMessage ?: "Could not solve — tap Edit to check digits."
+            outcome.errorMessage ?: "Could not solve ${resolvedLayout.label} — tap Edit to check digits."
         }
-        return AnalysisResult(board, outcome, note)
+        return AnalysisResult(resolvedBoard, outcome, note)
     }
 }

@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.RectF
 import com.sudokulens.ai.data.AppSettings
 import com.sudokulens.ai.model.DetectedBoard
+import com.sudokulens.ai.model.SudokuLayout
 import com.sudokulens.ai.util.ScreenUtils
 import org.json.JSONArray
 import org.json.JSONObject
@@ -13,7 +14,8 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * Cloud AI Vision reader supporting:
+ * Cloud AI Vision reader supporting ALL standard rectangular-box Sudoku variants
+ * (2×2 4×4, 2×3 / 3×2 6×6, 2×4 / 4×2 8×8, 3×3 9×9, 2×5 / 5×2 10×10, 3×4 / 4×3 12×12, 4×4 16×16):
  * 1) Google Gemini Vision REST API with automatic retired-model migration & self-healing fallback
  * 2) Any custom OpenAI-compatible Vision API endpoint (user's own live server/proxy)
  */
@@ -29,51 +31,64 @@ object GeminiVisionReader {
 
     private val DEFAULT_PROMPT = """
         You are reading a screenshot of a mobile Sudoku game app.
+        The Sudoku board can be ANY standard rectangular-box variant:
+        - 4x4 grid: boxRows=2, boxCols=2
+        - 6x6 grid: boxRows=2, boxCols=3 (2 rows tall x 3 cols wide boxes) OR boxRows=3, boxCols=2 (3 rows tall x 2 cols wide boxes)
+        - 8x8 grid: boxRows=2, boxCols=4 OR boxRows=4, boxCols=2
+        - 9x9 grid: boxRows=3, boxCols=3
+        - 10x10 grid: boxRows=2, boxCols=5 OR boxRows=5, boxCols=2
+        - 12x12 grid: boxRows=3, boxCols=4 OR boxRows=4, boxCols=3
+        - 16x16 grid: boxRows=4, boxCols=4
+
         Return ONLY valid JSON with NO markdown formatting:
         {
           "found": true,
+          "size": 6,
+          "boxRows": 2,
+          "boxCols": 3,
           "bounds": {"left": 0, "top": 0, "right": 1000, "bottom": 1000},
           "grid": [
-            [0,0,0,0,0,0,0,0,0],
-            [0,0,0,0,0,0,0,0,0],
-            [0,0,0,0,0,0,0,0,0],
-            [0,0,0,0,0,0,0,0,0],
-            [0,0,0,0,0,0,0,0,0],
-            [0,0,0,0,0,0,0,0,0],
-            [0,0,0,0,0,0,0,0,0],
-            [0,0,0,0,0,0,0,0,0],
-            [0,0,0,0,0,0,0,0,0]
+            [0,1,0,3,0,5],
+            ...
           ]
         }
         Rules:
-        - "bounds" is the tight outer bounding box of the 9x9 Sudoku grid itself (excluding buttons, header, timer, ads, or number pad), normalized from 0 to 1000 relative to the image width and height.
-        - "grid" must have exactly 9 rows and 9 columns.
-        - Use integer 1..9 for visible main given/filled digits (including digits inside blue/highlighted cells).
+        - Count the EXACT number of rows and columns in the grid to set "size" (DO NOT assume 9x9!).
+        - Look at the thicker/brighter box divider lines to set "boxRows" (height of one sub-box in rows) and "boxCols" (width of one sub-box in columns). Note: boxRows * boxCols MUST equal size.
+        - "bounds" is the tight outer bounding box of the Sudoku grid itself (excluding buttons, header, timer, ads, or number pad), normalized from 0 to 1000 relative to the image width and height.
+        - "grid" must have EXACTLY "size" rows and "size" columns.
+        - Use integer 1..size for visible main given/filled digits (including digits inside colored/highlighted cells). If letters are used for 10+, map A=10, B=11, C=12, D=13, E=14, F=15, G=16.
         - Carefully distinguish 6 (loop at BOTTOM) vs 9 (loop at TOP), and 5 (rounded belly + bottom bar) vs 7 (straight top bar, diagonal stem, open bottom).
-        - Verify each row, column, and 3x3 box has no accidental duplicate digit reads.
+        - Verify each row, column, and boxRows x boxCols box has no accidental duplicate digit reads.
         - Use 0 for empty cells AND ignore tiny pencil-mark / candidate note numbers completely.
-        - If no 9x9 Sudoku grid is visible, return {"found": false}.
+        - If no Sudoku grid is visible, return {"found": false}.
     """.trimIndent()
 
     private val CROPPED_PROMPT = """
-        This image is a cropped 9x9 Sudoku grid.
+        This image is a cropped Sudoku grid of ANY standard size (4x4, 6x6, 8x8, 9x9, 10x10, 12x12, or 16x16).
         Return ONLY valid JSON with NO markdown:
         {
           "found": true,
-          "grid": [ [9 rows of 9 ints] ]
+          "size": 6,
+          "boxRows": 2,
+          "boxCols": 3,
+          "grid": [ [size rows of size ints] ]
         }
         Rules:
-        - Use integer 1..9 for the main printed/filled digit in each cell (including blue/highlighted cells).
+        - Count the EXACT number of rows and columns to set "size" (DO NOT assume 9x9!).
+        - Look at the thicker/brighter sub-box borders to determine "boxRows" (rows tall per box) and "boxCols" (cols wide per box), where boxRows * boxCols == size.
+        - Use integer 1..size for the main printed/filled digit in each cell (including highlighted cells). For letters, map A=10..G=16.
         - Carefully distinguish 6 (loop at BOTTOM) vs 9 (loop at TOP), and 5 (rounded belly + bottom bar) vs 7 (straight top bar, diagonal stem).
-        - Verify no row/col/3x3 box contains duplicate digits.
+        - Verify no row, column, or boxRows x boxCols box contains duplicate digits.
         - Use 0 for blank cells AND ignore small corner pencil-mark notes.
-        - Read row by row carefully from top-left (row 0, col 0) to bottom-right (row 8, col 8).
+        - Read row by row carefully from top-left (row 0, col 0) to bottom-right (row size-1, col size-1).
     """.trimIndent()
 
     fun readWithGemini(
         fullScreenshot: Bitmap,
         settings: AppSettings,
-        overrideBounds: RectF? = null
+        overrideBounds: RectF? = null,
+        forcedLayout: SudokuLayout? = null
     ): Result<DetectedBoard> {
         val apiKey = settings.geminiApiKey
         if (apiKey.isEmpty()) {
@@ -84,12 +99,7 @@ object GeminiVisionReader {
         val base64 = ScreenUtils.encodeBitmapToJpegBase64(imgToSend, maxDim = 1280, quality = 88)
         if (imgToSend !== fullScreenshot) imgToSend.recycle()
 
-        val promptText = when {
-            isCropped -> CROPPED_PROMPT
-            settings.customPromptOverride.isNotEmpty() -> settings.customPromptOverride
-            else -> DEFAULT_PROMPT
-        }
-
+        val promptText = buildPrompt(isCropped, settings, forcedLayout)
         val candidates = buildCandidateModels(settings.geminiModel, apiKey)
         var lastError = "Gemini API request failed."
 
@@ -119,6 +129,7 @@ object GeminiVisionReader {
                     rawText = text,
                     fullScreenshot = fullScreenshot,
                     overrideBounds = if (isCropped) baseBounds else null,
+                    forcedLayout = forcedLayout,
                     sourceLabel = "Gemini AI ($model)"
                 )
                 if (parsed.isSuccess) {
@@ -134,11 +145,9 @@ object GeminiVisionReader {
             val err = resolved.exceptionOrNull()?.message ?: "Unknown Gemini error"
             lastError = err
             if (err.isAuthError()) {
-                // Invalid API key won't succeed on another model
                 return Result.failure(RuntimeException(err))
             }
             if (!err.isModelUnavailableError()) {
-                // Transient/network error: stop hammering other models
                 return Result.failure(RuntimeException(err))
             }
         }
@@ -149,7 +158,8 @@ object GeminiVisionReader {
     fun readWithCustomServer(
         fullScreenshot: Bitmap,
         settings: AppSettings,
-        overrideBounds: RectF? = null
+        overrideBounds: RectF? = null,
+        forcedLayout: SudokuLayout? = null
     ): Result<DetectedBoard> {
         val endpoint = settings.customEndpointUrl
         if (endpoint.isEmpty()) {
@@ -159,11 +169,7 @@ object GeminiVisionReader {
         val base64 = ScreenUtils.encodeBitmapToJpegBase64(imgToSend, maxDim = 1280, quality = 88)
         if (imgToSend !== fullScreenshot) imgToSend.recycle()
 
-        val promptText = when {
-            isCropped -> CROPPED_PROMPT
-            settings.customPromptOverride.isNotEmpty() -> settings.customPromptOverride
-            else -> DEFAULT_PROMPT
-        }
+        val promptText = buildPrompt(isCropped, settings, forcedLayout)
 
         val payload = JSONObject().apply {
             put("model", settings.customModelName)
@@ -227,10 +233,28 @@ object GeminiVisionReader {
                 rawText = text,
                 fullScreenshot = fullScreenshot,
                 overrideBounds = if (isCropped) baseBounds else null,
+                forcedLayout = forcedLayout,
                 sourceLabel = "Custom Server AI"
             )
         } catch (e: Exception) {
             Result.failure(e)
+        }
+    }
+
+    private fun buildPrompt(
+        isCropped: Boolean,
+        settings: AppSettings,
+        forcedLayout: SudokuLayout?
+    ): String {
+        val base = when {
+            isCropped -> CROPPED_PROMPT
+            settings.customPromptOverride.isNotEmpty() -> settings.customPromptOverride
+            else -> DEFAULT_PROMPT
+        }
+        return if (forcedLayout != null) {
+            "$base\n\nHINT: This board is specifically a ${forcedLayout.size}x${forcedLayout.size} Sudoku with ${forcedLayout.boxRows}x${forcedLayout.boxCols} boxes (boxRows=${forcedLayout.boxRows}, boxCols=${forcedLayout.boxCols})."
+        } else {
+            base
         }
     }
 
@@ -342,19 +366,12 @@ object GeminiVisionReader {
         }
     }
 
-    /**
-     * Builds ordered candidate model list: configured model first, known Flash models,
-     * plus live discovery from `/v1beta/models` if available.
-     */
     private fun buildCandidateModels(requested: String, apiKey: String): List<String> {
         val list = linkedSetOf<String>()
         val normReq = requested.trim().removePrefix("models/")
         if (normReq.isNotEmpty()) list.add(normReq)
         FALLBACK_MODELS.forEach { list.add(it) }
-
-        // Try discovering active Flash models dynamically (fast lightweight GET)
-        val discovered = discoverFlashModels(apiKey)
-        discovered.forEach { list.add(it) }
+        discoverFlashModels(apiKey).forEach { list.add(it) }
         return list.toList()
     }
 
@@ -393,7 +410,6 @@ object GeminiVisionReader {
                     found.add(name)
                 }
             }
-            // Prefer newest flash-lite / flash models first
             found.sortedWith(
                 compareByDescending<String> { it.contains("3.5") }
                     .thenByDescending { it.contains("3.0") || it.contains("gemini-3") }
@@ -452,6 +468,7 @@ object GeminiVisionReader {
         rawText: String,
         fullScreenshot: Bitmap,
         overrideBounds: RectF?,
+        forcedLayout: SudokuLayout?,
         sourceLabel: String
     ): Result<DetectedBoard> {
         val cleaned = rawText
@@ -469,21 +486,30 @@ object GeminiVisionReader {
         }
 
         val gridJson = json.getJSONArray("grid")
-        if (gridJson.length() != 9) {
-            return Result.failure(IllegalStateException("Expected 9 rows from AI, got ${gridJson.length()}."))
+        val n = gridJson.length()
+        if (n !in SudokuLayout.SUPPORTED_SIZES) {
+            return Result.failure(
+                IllegalStateException("Unsupported Sudoku size ${n}×${n} returned by AI.")
+            )
         }
-        val grid = Array(9) { IntArray(9) }
-        for (r in 0 until 9) {
+        val grid = Array(n) { IntArray(n) }
+        for (r in 0 until n) {
             val row = gridJson.getJSONArray(r)
-            if (row.length() != 9) {
-                return Result.failure(IllegalStateException("Row $r did not have 9 columns."))
+            if (row.length() != n) {
+                return Result.failure(IllegalStateException("Row $r had ${row.length()} columns, expected $n."))
             }
-            for (c in 0 until 9) {
-                grid[r][c] = row.optInt(c, 0).coerceIn(0, 9)
+            for (c in 0 until n) {
+                val rawVal = row.opt(c)
+                grid[r][c] = when (rawVal) {
+                    is Number -> rawVal.toInt().coerceIn(0, n)
+                    is String -> SudokuLayout.parseSymbol(rawVal, n)
+                    else -> 0
+                }
             }
         }
 
-        val cvBounds = overrideBounds ?: GridDetector.detectGridBounds(fullScreenshot)
+        val cvDetected = if (overrideBounds == null) GridDetector.detectGrid(fullScreenshot) else null
+        val cvBounds = overrideBounds ?: cvDetected?.bounds
         val aiBounds = json.optJSONObject("bounds")?.let { b ->
             val l = (b.optDouble("left", 0.0) / 1000.0 * fullScreenshot.width).toFloat()
             val t = (b.optDouble("top", 0.0) / 1000.0 * fullScreenshot.height).toFloat()
@@ -498,7 +524,8 @@ object GeminiVisionReader {
                 val dx = abs(cvBounds.centerX() - aiBounds.centerX())
                 val dy = abs(cvBounds.centerY() - aiBounds.centerY())
                 val dw = abs(cvBounds.width() - aiBounds.width())
-                if (dx < aiBounds.width() * 0.08f && dy < aiBounds.height() * 0.08f && dw < aiBounds.width() * 0.14f) {
+                val sizeMatches = cvDetected == null || cvDetected.layout.size == n
+                if (sizeMatches && dx < aiBounds.width() * 0.08f && dy < aiBounds.height() * 0.08f && dw < aiBounds.width() * 0.14f) {
                     cvBounds
                 } else {
                     aiBounds
@@ -509,11 +536,23 @@ object GeminiVisionReader {
             else -> return Result.failure(IllegalStateException("Could not determine grid position on screen."))
         }
 
+        val aiBoxRows = json.optInt("boxRows", 0)
+        val aiBoxCols = json.optInt("boxCols", 0)
+        val layout = when {
+            forcedLayout != null && forcedLayout.size == n -> forcedLayout
+            SudokuLayout.isValid(aiBoxRows, aiBoxCols) && aiBoxRows * aiBoxCols == n ->
+                SudokuLayout(aiBoxRows, aiBoxCols)
+            cvDetected != null && cvDetected.layout.size == n -> cvDetected.layout
+            else -> GridDetector.detectLayoutInBounds(fullScreenshot, finalBounds).takeIf { it.size == n }
+                ?: SudokuLayout.defaultForSize(n)
+        }
+
         return Result.success(
             DetectedBoard(
                 grid = grid,
                 bounds = finalBounds,
-                source = sourceLabel
+                source = sourceLabel,
+                layout = layout
             )
         )
     }
