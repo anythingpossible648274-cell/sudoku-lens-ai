@@ -6,31 +6,41 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.sudokulens.ai.model.SudokuLayout
 import com.sudokulens.ai.util.ScreenUtils
 import kotlin.math.abs
 
 /**
  * Interactive full-screen alignment overlay allowing the user to manually drag & resize
- * the 9x9 grid bounding box over ANY Sudoku app with pixel accuracy.
+ * the grid bounding box AND optionally pick the box layout (Auto, 2×2, 2×3, 3×2, 3×3, 4×3, etc.).
  */
 @SuppressLint("ViewConstructor")
 class GridAdjustView(
     context: Context,
     initialBounds: RectF,
-    private val onConfirm: (RectF) -> Unit,
+    initialLayout: SudokuLayout = SudokuLayout.STANDARD,
+    private val initialForcedLayout: SudokuLayout? = null,
+    private val onConfirm: (RectF, SudokuLayout?) -> Unit,
     private val onResetAuto: () -> Unit,
     private val onCancel: () -> Unit
 ) : FrameLayout(context) {
 
     private val box = RectF(initialBounds)
+    private var selectedForcedLayout: SudokuLayout? = initialForcedLayout
+    private var previewLayout: SudokuLayout = initialForcedLayout ?: initialLayout
     private val canvasView = AdjustCanvasView(context)
+    private val hintTv: TextView
+    private val chipViews = mutableMapOf<SudokuLayout?, TextView>()
 
     init {
         addView(
@@ -45,23 +55,61 @@ class GridAdjustView(
             setPadding(p, p, p, p)
         }
 
-        val hint = TextView(context).apply {
-            text = "Drag box or corners to match the 9×9 Sudoku grid"
+        hintTv = TextView(context).apply {
             setTextColor(Color.parseColor("#F1F5FF"))
             textSize = 13f
             gravity = Gravity.CENTER
+            setPadding(0, 0, 0, ScreenUtils.dpToPx(context, 8f))
+        }
+        panel.addView(hintTv)
+
+        // Horizontal box-type selector: Auto + all common box layouts
+        val chipScroll = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
             setPadding(0, 0, 0, ScreenUtils.dpToPx(context, 10f))
         }
-        panel.addView(hint)
+        val chipRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val options: List<SudokuLayout?> = listOf(null) + SudokuLayout.QUICK_PICKS
+        for (opt in options) {
+            val chip = TextView(context).apply {
+                text = opt?.shortLabel ?: "Auto"
+                textSize = 12f
+                typeface = Typeface.DEFAULT_BOLD
+                val px = ScreenUtils.dpToPx(context, 11f)
+                val py = ScreenUtils.dpToPx(context, 6f)
+                setPadding(px, py, px, py)
+                setOnClickListener {
+                    selectedForcedLayout = opt
+                    previewLayout = opt ?: initialLayout
+                    refreshChips()
+                    canvasView.invalidate()
+                }
+            }
+            val clp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = ScreenUtils.dpToPx(context, 6f)
+            }
+            chipViews[opt] = chip
+            chipRow.addView(chip, clp)
+        }
+        chipScroll.addView(chipRow)
+        panel.addView(chipScroll)
 
         val row = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
 
-        val btnAuto = makeBtn("Auto", "#334155") { onResetAuto() }
+        val btnAuto = makeBtn("Reset Auto", "#334155") { onResetAuto() }
         val btnCancel = makeBtn("Cancel", "#7F1D1D") { onCancel() }
-        val btnApply = makeBtn("Lock & Solve", "#0891B2") { onConfirm(RectF(box)) }
+        val btnApply = makeBtn("Lock & Solve", "#0891B2") {
+            onConfirm(RectF(box), selectedForcedLayout)
+        }
 
         val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
             marginEnd = ScreenUtils.dpToPx(context, 6f)
@@ -78,9 +126,28 @@ class GridAdjustView(
             Gravity.BOTTOM
         ).apply {
             val m = ScreenUtils.dpToPx(context, 16f)
-            setMargins(m, m, m, ScreenUtils.dpToPx(context, 42f))
+            setMargins(m, m, m, ScreenUtils.dpToPx(context, 38f))
         }
         addView(panel, panelLp)
+        refreshChips()
+    }
+
+    private fun refreshChips() {
+        val label = if (selectedForcedLayout == null) {
+            "Auto-detect box • Drag corners to match grid (${previewLayout.label})"
+        } else {
+            "Locked to ${previewLayout.label} • Drag corners to match grid"
+        }
+        hintTv.text = label
+        for ((opt, tv) in chipViews) {
+            val active = opt == selectedForcedLayout
+            tv.setTextColor(if (active) Color.parseColor("#0B0F1A") else Color.parseColor("#CBD5E1"))
+            tv.background = GradientDrawable().apply {
+                cornerRadius = ScreenUtils.dpToPx(context, 14f).toFloat()
+                setColor(if (active) Color.parseColor("#22D3EE") else Color.parseColor("#1E293B"))
+                setStroke(1, if (active) Color.parseColor("#22D3EE") else Color.parseColor("#334155"))
+            }
+        }
     }
 
     private fun makeBtn(label: String, bgHex: String, onClick: () -> Unit): Button {
@@ -106,13 +173,13 @@ class GridAdjustView(
         }
         private val subLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 2f
-            color = Color.argb(145, 34, 211, 238)
+            strokeWidth = 2.5f
+            color = Color.argb(185, 34, 211, 238)
         }
         private val thinLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = 1f
-            color = Color.argb(75, 255, 255, 255)
+            color = Color.argb(80, 255, 255, 255)
         }
         private val handlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
@@ -137,26 +204,24 @@ class GridAdjustView(
             val w = width.toFloat()
             val h = height.toFloat()
 
-            // Darken area outside selection box
             canvas.drawRect(0f, 0f, w, box.top, dimPaint)
             canvas.drawRect(0f, box.bottom, w, h, dimPaint)
             canvas.drawRect(0f, box.top, box.left, box.bottom, dimPaint)
             canvas.drawRect(box.right, box.top, w, box.bottom, dimPaint)
 
-            // Draw 9x9 preview lines
-            val cw = box.width() / 9f
-            val ch = box.height() / 9f
-            for (i in 1..8) {
-                val paint = if (i % 3 == 0) subLinePaint else thinLinePaint
+            // Draw exact preview lines matching selected boxRows × boxCols layout
+            val n = previewLayout.size
+            val cw = box.width() / n.toFloat()
+            val ch = box.height() / n.toFloat()
+            for (i in 1 until n) {
                 val vx = box.left + i * cw
                 val hy = box.top + i * ch
-                canvas.drawLine(vx, box.top, vx, box.bottom, paint)
-                canvas.drawLine(box.left, hy, box.right, hy, paint)
+                canvas.drawLine(vx, box.top, vx, box.bottom, if (i % previewLayout.boxCols == 0) subLinePaint else thinLinePaint)
+                canvas.drawLine(box.left, hy, box.right, hy, if (i % previewLayout.boxRows == 0) subLinePaint else thinLinePaint)
             }
 
             canvas.drawRect(box, borderPaint)
 
-            // Corner handles
             val corners = listOf(
                 box.left to box.top,
                 box.right to box.top,

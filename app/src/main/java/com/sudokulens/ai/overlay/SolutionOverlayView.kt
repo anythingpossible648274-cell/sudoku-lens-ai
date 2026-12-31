@@ -8,11 +8,12 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.view.View
 import com.sudokulens.ai.model.OverlaySolution
+import com.sudokulens.ai.model.SudokuLayout
 import kotlin.math.min
 
 /**
  * Click-through full-screen transparent overlay that renders solved Sudoku numbers
- * directly inside the empty cells of whatever Sudoku app is visible underneath.
+ * directly inside the empty cells of ANY supported Sudoku grid (2×2 through 4×4).
  */
 class SolutionOverlayView(context: Context) : View(context) {
 
@@ -48,7 +49,7 @@ class SolutionOverlayView(context: Context) : View(context) {
 
     private val boxLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 2f
+        strokeWidth = 2.5f
     }
 
     private val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -97,7 +98,7 @@ class SolutionOverlayView(context: Context) : View(context) {
             Color.blue(accentColor)
         )
         boxLinePaint.color = Color.argb(
-            85,
+            95,
             Color.red(accentColor),
             Color.green(accentColor),
             Color.blue(accentColor)
@@ -119,31 +120,38 @@ class SolutionOverlayView(context: Context) : View(context) {
         val gridH = b.height()
         if (gridW < 60f || gridH < 60f) return
 
-        val cellW = gridW / 9f
-        val cellH = gridH / 9f
+        val layout = sol.layout
+        val n = layout.size
+        val cellW = gridW / n.toFloat()
+        val cellH = gridH / n.toFloat()
         val baseCell = min(cellW, cellH)
 
-        // Draw crisp subtle outer frame + 3x3 guide lines so alignment is visually obvious
+        // Draw crisp outer frame + exact boxRows × boxCols guide lines
         canvas.drawRoundRect(b, 8f, 8f, borderPaint)
-        for (i in 1..2) {
-            val vx = b.left + cellW * i * 3
-            val hy = b.top + cellH * i * 3
+        var vc = layout.boxCols
+        while (vc < n) {
+            val vx = b.left + cellW * vc
             canvas.drawLine(vx, b.top, vx, b.bottom, boxLinePaint)
+            vc += layout.boxCols
+        }
+        var hr = layout.boxRows
+        while (hr < n) {
+            val hy = b.top + cellH * hr
             canvas.drawLine(b.left, hy, b.right, hy, boxLinePaint)
+            hr += layout.boxRows
         }
 
-        val textSize = baseCell * 0.56f * fontScale
-        textPaint.textSize = textSize
-        shadowPaint.textSize = textSize
-        val fm = textPaint.fontMetrics
-        val baselineOffset = -(fm.ascent + fm.descent) / 2f
+        val singleTextSize = baseCell * 0.56f * fontScale
+        val doubleTextSize = baseCell * 0.42f * fontScale
 
         val padX = cellW * 0.10f
         val padY = cellH * 0.10f
         val badgeRadius = baseCell * 0.18f
 
-        for (r in 0 until 9) {
-            for (c in 0 until 9) {
+        for (r in 0 until n) {
+            if (r >= sol.original.size || r >= sol.solved.size) continue
+            for (c in 0 until n) {
+                if (c >= sol.original[r].size || c >= sol.solved[r].size) continue
                 // Never draw over original given clues
                 if (sol.original[r][c] != 0) continue
 
@@ -156,7 +164,7 @@ class SolutionOverlayView(context: Context) : View(context) {
                 if (!shouldDraw) continue
 
                 val digit = sol.solved[r][c]
-                if (digit !in 1..9) continue
+                if (digit !in 1..n) continue
 
                 val left = b.left + c * cellW
                 val top = b.top + r * cellH
@@ -175,9 +183,14 @@ class SolutionOverlayView(context: Context) : View(context) {
                     canvas.drawRoundRect(tempRect, badgeRadius, badgeRadius, badgeStrokePaint)
                 }
 
-                val digitStr = digit.toString()
+                val digitStr = SudokuLayout.formatSymbol(digit)
+                val textSize = if (digitStr.length > 1) doubleTextSize else singleTextSize
+                textPaint.textSize = textSize
+                shadowPaint.textSize = textSize
+                val fm = textPaint.fontMetrics
+                val baselineOffset = -(fm.ascent + fm.descent) / 2f
+
                 if (!showBadges) {
-                    // Draw subtle dark shadow outline for legibility on white themes
                     canvas.drawText(digitStr, cx + 2f, cy + baselineOffset + 2f, shadowPaint)
                 }
                 textPaint.color = if (isLastHint) Color.parseColor("#FDE68A") else accentColor

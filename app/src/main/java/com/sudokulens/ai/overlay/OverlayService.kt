@@ -34,6 +34,7 @@ import androidx.core.app.NotificationCompat
 import com.sudokulens.ai.R
 import com.sudokulens.ai.data.AppSettings
 import com.sudokulens.ai.model.OverlaySolution
+import com.sudokulens.ai.model.SudokuLayout
 import com.sudokulens.ai.solver.SudokuSolver
 import com.sudokulens.ai.ui.MainActivity
 import com.sudokulens.ai.util.ScreenUtils
@@ -45,7 +46,7 @@ import kotlin.math.abs
  * Foreground Service powering:
  * - Persistent draggable floating button & expandable control bar
  * - Android 8..16 compliant MediaProjection screen capture
- * - AI Vision / Offline ML Kit board analysis
+ * - Multi-variant AI Vision / Offline ML Kit board analysis (2×2 through 4×4)
  * - Click-through AR solution overlay, manual aligner, and interactive grid editor
  */
 class OverlayService : Service() {
@@ -77,6 +78,8 @@ class OverlayService : Service() {
 
     // Latest detected board state for Edit/Align/Hint
     private var lastGrid: Array<IntArray> = Array(9) { IntArray(9) }
+    private var lastLayout: SudokuLayout = SudokuLayout.STANDARD
+    private var forcedLayout: SudokuLayout? = null
     private var lastBounds: RectF? = null
     private var activeSolution: OverlaySolution? = null
     private var isSolving = false
@@ -277,11 +280,9 @@ class OverlayService : Service() {
             y = ScreenUtils.dpToPx(this@OverlayService, 140f)
         }
 
-        // Draggable collapsed bubble + tap to expand
         val collapsedTouch = makeDragListener(params, onClick = { setExpanded(true) })
         bubbleCollapsed?.setOnTouchListener(collapsedTouch)
 
-        // Draggable collapse handle + tap to collapse
         val collapseTouch = makeDragListener(params, onClick = { setExpanded(false) })
         btnCollapse.setOnTouchListener(collapseTouch)
 
@@ -344,7 +345,6 @@ class OverlayService : Service() {
         bubbleCollapsed?.visibility = if (expand) View.GONE else View.VISIBLE
         bubbleExpanded?.visibility = if (expand) View.VISIBLE else View.GONE
 
-        // Clamp horizontal position so the expanded bar stays inside the screen
         val params = bubbleParams ?: return
         val root = bubbleRoot ?: return
         if (expand) {
@@ -368,7 +368,6 @@ class OverlayService : Service() {
         btnSolve?.text = "..."
         setStatus("Scanning screen…")
 
-        // Temporarily hide our floating controls & old solution so they never cover digits
         val prevSolutionVisibility = solutionView?.visibility ?: View.GONE
         solutionView?.visibility = View.INVISIBLE
         bubbleRoot?.visibility = View.INVISIBLE
@@ -385,11 +384,13 @@ class OverlayService : Service() {
                 return@postDelayed
             }
 
-            setStatus("Reading Sudoku (${settings.readerMode.label.substringBefore(" ")})…")
+            val lockLabel = forcedLayout?.shortLabel ?: "Auto"
+            setStatus("Reading Sudoku ($lockLabel • ${settings.readerMode.label.substringBefore(" ")})…")
             val manualBounds = settings.manualBounds
+            val activeForced = forcedLayout
 
             worker.execute {
-                val analysis = BoardAnalyzer.analyzeAndSolve(bitmap, settings, manualBounds)
+                val analysis = BoardAnalyzer.analyzeAndSolve(bitmap, settings, manualBounds, activeForced)
                 bitmap.recycle()
 
                 mainHandler.post {
@@ -401,12 +402,13 @@ class OverlayService : Service() {
 
                     if (board != null) {
                         lastGrid = board.copyGrid()
+                        lastLayout = board.layout
                         lastBounds = RectF(board.bounds)
                     }
 
                     if (outcome != null && outcome.success && outcome.solved != null && board != null) {
                         val firstHint = if (hintOnly) {
-                            SudokuSolver.pickNextHintCell(outcome.original, emptySet())
+                            SudokuSolver.pickNextHintCell(outcome.original, emptySet(), outcome.layout)
                         } else null
 
                         val sol = OverlaySolution(
@@ -414,20 +416,21 @@ class OverlayService : Service() {
                             solved = outcome.solved,
                             bounds = RectF(board.bounds),
                             source = board.source,
+                            layout = outcome.layout,
                             revealedHints = if (firstHint != null) setOf(firstHint) else emptySet(),
                             hintOnlyMode = hintOnly,
                             lastHintCell = firstHint
                         )
                         showSolutionOverlay(sol)
                         val missing = sol.missingCellsCount()
-                        setStatus("✓ ${analysis.note} • $missing cells filled")
+                        setStatus("✓ ${analysis.note} • $missing cells")
                     } else {
                         solutionView?.visibility = View.GONE
                         setStatus("⚠ ${analysis.note}")
-                        if (board != null && board.clueCount >= 10) {
+                        if (board != null && board.clueCount >= board.layout.minClues) {
                             Toast.makeText(
                                 this@OverlayService,
-                                "Check misread digit in Edit mode",
+                                "Check misread digit or box type in Edit mode",
                                 Toast.LENGTH_SHORT
                             ).show()
                         }
@@ -443,24 +446,30 @@ class OverlayService : Service() {
             triggerSolve(hintOnly = true)
             return
         }
-        val nextCell = SudokuSolver.pickNextHintCell(current.original, current.revealedHints)
+        val nextCell = SudokuSolver.pickNextHintCell(current.original, current.revealedHints, current.layout)
         if (!current.hintOnlyMode) {
-            // Switch from full view to 1-hint mode
-            val first = SudokuSolver.pickNextHintCell(current.original, emptySet())
+            val first = SudokuSolver.pickNextHintCell(current.original, emptySet(), current.layout)
             val updated = current.copy(
                 hintOnlyMode = true,
                 revealedHints = if (first != null) setOf(first) else emptySet(),
                 lastHintCell = first
             )
             showSolutionOverlay(updated)
-            setStatus(if (first != null) "Hint: R${first.first + 1} C${first.second + 1} = ${updated.solved[first.first][first.second]}" else "Board complete!")
+            setStatus(
+                if (first != null) {
+                    "Hint: R${first.first + 1} C${first.second + 1} = ${SudokuLayout.formatSymbol(updated.solved[first.first][first.second])}"
+                } else {
+                    "Board complete!"
+                }
+            )
         } else if (nextCell != null) {
             val updated = current.copy(
                 revealedHints = current.revealedHints + nextCell,
                 lastHintCell = nextCell
             )
             showSolutionOverlay(updated)
-            setStatus("Hint: R${nextCell.first + 1} C${nextCell.second + 1} = ${updated.solved[nextCell.first][nextCell.second]} (${updated.revealedHints.size}/${updated.missingCellsCount()})")
+            val valStr = SudokuLayout.formatSymbol(updated.solved[nextCell.first][nextCell.second])
+            setStatus("Hint: R${nextCell.first + 1} C${nextCell.second + 1} = $valStr (${updated.revealedHints.size}/${updated.missingCellsCount()})")
         } else {
             setStatus("All hints revealed!")
         }
@@ -470,7 +479,6 @@ class OverlayService : Service() {
         return try {
             createOrResizeVirtualDisplay()
             val reader = imageReader ?: return null
-            // Drain any stale pre-hide frame sitting in the buffer
             reader.acquireLatestImage()?.close()
             Thread.sleep(50)
             var image = reader.acquireLatestImage()
@@ -524,7 +532,6 @@ class OverlayService : Service() {
             }
             windowManager.addView(view, params)
             solutionView = view
-            // Keep floating bubble ABOVE solution overlay
             bubbleRoot?.let { br ->
                 bubbleParams?.let { bp ->
                     windowManager.removeView(br)
@@ -561,16 +568,22 @@ class OverlayService : Service() {
         val view = GridAdjustView(
             context = this,
             initialBounds = initial,
-            onConfirm = { rect ->
+            initialLayout = lastLayout,
+            initialForcedLayout = forcedLayout,
+            onConfirm = { rect, chosenLayout ->
                 settings.manualBounds = rect
+                forcedLayout = chosenLayout
+                if (chosenLayout != null) lastLayout = chosenLayout
                 lastBounds = RectF(rect)
                 removeAdjustOverlay()
                 bubbleRoot?.visibility = View.VISIBLE
-                setStatus("Grid locked! Solving…")
+                val label = chosenLayout?.shortLabel ?: "Auto"
+                setStatus("Grid locked ($label)! Solving…")
                 triggerSolve(hintOnly = false)
             },
             onResetAuto = {
                 settings.manualBounds = null
+                forcedLayout = null
                 removeAdjustOverlay()
                 bubbleRoot?.visibility = View.VISIBLE
                 setStatus("Auto-detect reset! Solving…")
@@ -614,9 +627,11 @@ class OverlayService : Service() {
         val view = EditGridOverlayView(
             context = this,
             initialGrid = lastGrid,
-            onSolveRequested = { edited ->
-                lastGrid = Array(9) { r -> edited[r].clone() }
-                val outcome = SudokuSolver.solve(edited)
+            initialLayout = lastLayout,
+            onSolveRequested = { edited, chosenLayout ->
+                lastGrid = Array(edited.size) { r -> edited[r].clone() }
+                lastLayout = chosenLayout
+                val outcome = SudokuSolver.solve(edited, chosenLayout)
                 if (outcome.success && outcome.solved != null) {
                     removeEditOverlay()
                     bubbleRoot?.visibility = View.VISIBLE
@@ -631,14 +646,15 @@ class OverlayService : Service() {
                         original = outcome.original,
                         solved = outcome.solved,
                         bounds = RectF(bounds),
-                        source = "Manual Edit"
+                        source = "Manual Edit",
+                        layout = chosenLayout
                     )
                     showSolutionOverlay(sol)
-                    setStatus("✓ Solved in ${outcome.elapsedMs}ms!")
+                    setStatus("✓ Solved ${chosenLayout.shortLabel} in ${outcome.elapsedMs}ms!")
                 } else {
                     Toast.makeText(
                         this,
-                        outcome.errorMessage ?: "Invalid board — check highlighted conflicts.",
+                        outcome.errorMessage ?: "Invalid ${chosenLayout.label} board — check highlighted conflicts.",
                         Toast.LENGTH_LONG
                     ).show()
                 }
