@@ -11,7 +11,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.PointF
 import android.graphics.RectF
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -32,6 +34,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import com.sudokulens.ai.R
+import com.sudokulens.ai.automation.SudokuAutoFillService
 import com.sudokulens.ai.data.AppSettings
 import com.sudokulens.ai.model.OverlaySolution
 import com.sudokulens.ai.model.SudokuLayout
@@ -39,15 +42,17 @@ import com.sudokulens.ai.solver.SudokuSolver
 import com.sudokulens.ai.ui.MainActivity
 import com.sudokulens.ai.util.ScreenUtils
 import com.sudokulens.ai.vision.BoardAnalyzer
+import com.sudokulens.ai.vision.KeypadDetector
 import java.util.concurrent.Executors
 import kotlin.math.abs
 
 /**
  * Foreground Service powering:
  * - Persistent draggable floating button & expandable control bar
- * - Android 8..16 compliant MediaProjection screen capture
+ * - Android 8..16 compliant MediaProjection screen capture (drain-before-hide + retry loop)
  * - Multi-variant AI Vision / Offline ML Kit board analysis (2×2 through 4×4)
- * - Click-through AR solution overlay, manual aligner, and interactive grid editor
+ * - Click-through AR solution overlay, manual aligner, interactive grid editor
+ * - Optional Accessibility-based Auto-Fill (blank cell → matching bottom digit button)
  */
 class OverlayService : Service() {
 
@@ -69,6 +74,7 @@ class OverlayService : Service() {
     private var bubbleExpanded: View? = null
     private var tvStatus: TextView? = null
     private var btnSolve: TextView? = null
+    private var btnAutoFill: TextView? = null
     private var btnHint: TextView? = null
     private var btnClear: TextView? = null
 
@@ -76,13 +82,20 @@ class OverlayService : Service() {
     private var adjustView: GridAdjustView? = null
     private var editView: EditGridOverlayView? = null
 
-    // Latest detected board state for Edit/Align/Hint
+    // Latest detected board state for Edit/Align/Hint/Auto-Fill
     private var lastGrid: Array<IntArray> = Array(9) { IntArray(9) }
     private var lastLayout: SudokuLayout = SudokuLayout.STANDARD
     private var forcedLayout: SudokuLayout? = null
     private var lastBounds: RectF? = null
     private var activeSolution: OverlaySolution? = null
+
+    @Volatile
+    private var lastCleanScreenshot: Bitmap? = null
+    private var cachedKeypad: Map<Int, PointF> = emptyMap()
+    private var cachedKeypadKey: String = ""
+
     private var isSolving = false
+    private var isLocatingKeypad = false
     private var isExpanded = false
 
     private val projectionCallback = object : MediaProjection.Callback() {
@@ -226,7 +239,8 @@ class OverlayService : Service() {
         captureWidth = size.width
         captureHeight = size.height
 
-        val reader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 2)
+        // maxImages = 3 avoids ImageReader starvation / IllegalStateException under rapid captures
+        val reader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 3)
         imageReader = reader
         virtualDisplay = projection.createVirtualDisplay(
             "SudokuLensCapture",
@@ -259,6 +273,7 @@ class OverlayService : Service() {
         bubbleExpanded = view.findViewById(R.id.bubbleExpanded)
         tvStatus = view.findViewById(R.id.tvOverlayStatus)
         btnSolve = view.findViewById(R.id.btnSolve)
+        btnAutoFill = view.findViewById(R.id.btnAutoFill)
         btnHint = view.findViewById(R.id.btnHint)
         btnClear = view.findViewById(R.id.btnClear)
 
@@ -287,10 +302,12 @@ class OverlayService : Service() {
         btnCollapse.setOnTouchListener(collapseTouch)
 
         btnSolve?.setOnClickListener { triggerSolve(hintOnly = false) }
+        btnAutoFill?.setOnClickListener { triggerAutoFillOrStop() }
         btnHint?.setOnClickListener { triggerHint() }
         btnEdit.setOnClickListener { showEditOverlay() }
         btnAlign.setOnClickListener { showAdjustOverlay() }
         btnClear?.setOnClickListener {
+            cancelAutoFillIfRunning()
             clearSolutionOverlay()
             setStatus("Overlay cleared")
         }
@@ -349,14 +366,18 @@ class OverlayService : Service() {
         val root = bubbleRoot ?: return
         if (expand) {
             val screen = ScreenUtils.getRealScreenSize(this)
-            val estWidth = ScreenUtils.dpToPx(this, 340f)
-            params.x = params.x.coerceIn(ScreenUtils.dpToPx(this, 8f), (screen.width - estWidth).coerceAtLeast(8))
+            val estWidth = ScreenUtils.dpToPx(this, 348f)
+            params.x = params.x.coerceIn(
+                ScreenUtils.dpToPx(this, 6f),
+                (screen.width - estWidth).coerceAtLeast(6)
+            )
             windowManager.updateViewLayout(root, params)
         }
     }
 
     private fun triggerSolve(hintOnly: Boolean) {
         if (isSolving) return
+        cancelAutoFillIfRunning()
         if (mediaProjection == null) {
             setStatus("Requesting screen capture access…")
             startActivity(CapturePermissionActivity.createIntent(this, autoSolve = true))
@@ -368,77 +389,364 @@ class OverlayService : Service() {
         btnSolve?.text = "..."
         setStatus("Scanning screen…")
 
+        // Ensure virtual display exists on main thread, then drain STALE pre-hide frames
+        // BEFORE hiding the floating overlay so we never discard the fresh post-hide frame!
+        createOrResizeVirtualDisplay()
+        drainStaleFrames()
+
         val prevSolutionVisibility = solutionView?.visibility ?: View.GONE
         solutionView?.visibility = View.INVISIBLE
         bubbleRoot?.visibility = View.INVISIBLE
 
-        mainHandler.postDelayed({
-            val bitmap = captureScreenFrame()
-            bubbleRoot?.visibility = View.VISIBLE
+        val manualBounds = settings.manualBounds
+        val activeForced = forcedLayout
+        val lockLabel = activeForced?.shortLabel ?: "Auto"
 
-            if (bitmap == null) {
-                solutionView?.visibility = prevSolutionVisibility
-                isSolving = false
-                btnSolve?.text = "Solve"
-                setStatus("Capture failed — please tap Solve again")
-                return@postDelayed
-            }
+        // Wait on worker thread (never block UI thread!) for SurfaceFlinger to push the clean frame
+        worker.execute {
+            val bitmap = captureFreshFrameAfterHide()
 
-            val lockLabel = forcedLayout?.shortLabel ?: "Auto"
-            setStatus("Reading Sudoku ($lockLabel • ${settings.readerMode.label.substringBefore(" ")})…")
-            val manualBounds = settings.manualBounds
-            val activeForced = forcedLayout
-
-            worker.execute {
-                val analysis = BoardAnalyzer.analyzeAndSolve(bitmap, settings, manualBounds, activeForced)
-                bitmap.recycle()
-
-                mainHandler.post {
+            mainHandler.post {
+                bubbleRoot?.visibility = View.VISIBLE
+                if (bitmap == null) {
+                    solutionView?.visibility = prevSolutionVisibility
                     isSolving = false
                     btnSolve?.text = "Solve"
+                    setStatus("Capture failed — please tap Solve again")
+                } else {
+                    setStatus("Reading Sudoku ($lockLabel • ${settings.readerMode.label.substringBefore(" ")})…")
+                }
+            }
 
-                    val board = analysis.board
-                    val outcome = analysis.solveOutcome
+            if (bitmap == null) return@execute
 
-                    if (board != null) {
-                        lastGrid = board.copyGrid()
-                        lastLayout = board.layout
-                        lastBounds = RectF(board.bounds)
+            val analysis = BoardAnalyzer.analyzeAndSolve(bitmap, settings, manualBounds, activeForced)
+            replaceLastCleanScreenshot(bitmap)
+
+            mainHandler.post {
+                isSolving = false
+                btnSolve?.text = "Solve"
+
+                val board = analysis.board
+                val outcome = analysis.solveOutcome
+
+                if (board != null) {
+                    lastGrid = board.copyGrid()
+                    lastLayout = board.layout
+                    lastBounds = RectF(board.bounds)
+                }
+
+                if (outcome != null && outcome.success && outcome.solved != null && board != null) {
+                    val firstHint = if (hintOnly) {
+                        SudokuSolver.pickNextHintCell(outcome.original, emptySet(), outcome.layout)
+                    } else null
+
+                    val sol = OverlaySolution(
+                        original = outcome.original,
+                        solved = outcome.solved,
+                        bounds = RectF(board.bounds),
+                        source = board.source,
+                        layout = outcome.layout,
+                        revealedHints = if (firstHint != null) setOf(firstHint) else emptySet(),
+                        hintOnlyMode = hintOnly,
+                        lastHintCell = firstHint
+                    )
+                    // Invalidate cached keypad if board location/layout changed
+                    val newKey = keypadCacheKey(sol.bounds, sol.layout)
+                    if (newKey != cachedKeypadKey) {
+                        cachedKeypad = emptyMap()
+                        cachedKeypadKey = newKey
                     }
-
-                    if (outcome != null && outcome.success && outcome.solved != null && board != null) {
-                        val firstHint = if (hintOnly) {
-                            SudokuSolver.pickNextHintCell(outcome.original, emptySet(), outcome.layout)
-                        } else null
-
-                        val sol = OverlaySolution(
-                            original = outcome.original,
-                            solved = outcome.solved,
-                            bounds = RectF(board.bounds),
-                            source = board.source,
-                            layout = outcome.layout,
-                            revealedHints = if (firstHint != null) setOf(firstHint) else emptySet(),
-                            hintOnlyMode = hintOnly,
-                            lastHintCell = firstHint
-                        )
-                        showSolutionOverlay(sol)
-                        val missing = sol.missingCellsCount()
-                        setStatus("✓ ${analysis.note} • $missing cells")
-                    } else {
-                        solutionView?.visibility = View.GONE
-                        setStatus("⚠ ${analysis.note}")
-                        if (board != null && board.clueCount >= board.layout.minClues) {
-                            Toast.makeText(
-                                this@OverlayService,
-                                "Check misread digit or box type in Edit mode",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        }
+                    showSolutionOverlay(sol)
+                    val missing = sol.missingCellsCount()
+                    setStatus("✓ ${analysis.note} • $missing cells (tap Auto-Fill)")
+                } else {
+                    activeSolution = null
+                    solutionView?.visibility = View.GONE
+                    updateAutoFillButtonState(isFilling = false, visible = false)
+                    setStatus("⚠ ${analysis.note}")
+                    if (board != null && board.clueCount >= board.layout.minClues) {
+                        Toast.makeText(
+                            this@OverlayService,
+                            "Check misread digit or box type in Edit mode",
+                            Toast.LENGTH_SHORT
+                        ).show()
                     }
                 }
             }
-        }, 260L)
+        }
     }
+
+    private fun drainStaleFrames() {
+        val reader = imageReader ?: return
+        try {
+            var drained = 0
+            while (drained < 4) {
+                val img = reader.acquireLatestImage() ?: break
+                img.close()
+                drained++
+            }
+        } catch (_: Exception) {
+            // Safe to ignore
+        }
+    }
+
+    /**
+     * Runs on the background worker thread after the overlay views have been hidden.
+     * Polls for up to ~900ms until SurfaceFlinger delivers the clean frame (typically ~140-200ms).
+     * Never discards the newly arrived frame, solving the static-screen "Capture failed" bug.
+     */
+    private fun captureFreshFrameAfterHide(): Bitmap? {
+        return try {
+            // Let WindowManager commit View.INVISIBLE before first acquire
+            Thread.sleep(150L)
+
+            val reader = imageReader ?: return null
+            var image = reader.acquireLatestImage()
+            var attempts = 0
+            while (image == null && attempts < 18) {
+                Thread.sleep(45L)
+                image = reader.acquireLatestImage()
+                attempts++
+            }
+            if (image == null) return null
+
+            image.use { img ->
+                val plane = img.planes[0]
+                val buffer = plane.buffer
+                val pixelStride = plane.pixelStride
+                val rowStride = plane.rowStride
+                if (pixelStride <= 0 || captureWidth <= 0 || captureHeight <= 0) return null
+                val rowPadding = (rowStride - pixelStride * captureWidth).coerceAtLeast(0)
+                val paddedWidth = captureWidth + rowPadding / pixelStride
+
+                val padded = Bitmap.createBitmap(
+                    paddedWidth,
+                    captureHeight,
+                    Bitmap.Config.ARGB_8888
+                )
+                buffer.rewind()
+                padded.copyPixelsFromBuffer(buffer)
+
+                val cropped = if (paddedWidth != captureWidth) {
+                    Bitmap.createBitmap(padded, 0, 0, captureWidth, captureHeight).also {
+                        padded.recycle()
+                    }
+                } else {
+                    padded
+                }
+                cropped
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun replaceLastCleanScreenshot(bmp: Bitmap) {
+        val old = lastCleanScreenshot
+        lastCleanScreenshot = bmp
+        if (old != null && old !== bmp && !old.isRecycled) {
+            old.recycle()
+        }
+    }
+
+    private fun triggerAutoFillOrStop() {
+        val service = SudokuAutoFillService.instance
+        if (service != null && service.isFilling) {
+            service.cancelAutoFill()
+            updateAutoFillButtonState(isFilling = false, visible = activeSolution != null)
+            setStatus("Auto-Fill stopped")
+            return
+        }
+
+        if (isLocatingKeypad || isSolving) return
+        val sol = activeSolution
+        if (sol == null) {
+            setStatus("Tap Solve first, then Auto-Fill")
+            return
+        }
+
+        if (service == null) {
+            if (!SudokuAutoFillService.isEnabled(this)) {
+                Toast.makeText(
+                    this,
+                    "Enable 'Sudoku Lens AI Auto-Fill' in Accessibility Settings first",
+                    Toast.LENGTH_LONG
+                ).show()
+                setStatus("Enable Auto-Fill in Accessibility settings")
+                try {
+                    startActivity(
+                        Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                    )
+                } catch (_: Exception) {
+                }
+            } else {
+                setStatus("Auto-Fill service restarting — toggle it off/on in Accessibility")
+            }
+            return
+        }
+
+        val n = sol.layout.size
+        val missingCells = mutableListOf<Triple<Int, Int, Int>>() // r, c, digit
+        for (r in 0 until n) {
+            if (r >= sol.original.size || r >= sol.solved.size) continue
+            for (c in 0 until n) {
+                if (c >= sol.original[r].size || c >= sol.solved[r].size) continue
+                if (sol.original[r][c] == 0 && sol.solved[r][c] in 1..n) {
+                    missingCells.add(Triple(r, c, sol.solved[r][c]))
+                }
+            }
+        }
+        if (missingCells.isEmpty()) {
+            setStatus("Board already complete!")
+            return
+        }
+
+        val neededDigits = missingCells.map { it.third }.toSet()
+        val key = keypadCacheKey(sol.bounds, sol.layout)
+        val cachedValid = key == cachedKeypadKey && neededDigits.all { it in cachedKeypad }
+
+        if (cachedValid) {
+            runAutoFillWithButtons(service, sol, missingCells, cachedKeypad)
+            return
+        }
+
+        isLocatingKeypad = true
+        setStatus("Finding bottom number buttons…")
+        updateAutoFillButtonState(isFilling = false, visible = true, label = "...")
+
+        val screen = ScreenUtils.getRealScreenSize(this)
+        val screenshotRef = lastCleanScreenshot?.takeIf { !it.isRecycled }
+        val screenshotCopy = screenshotRef?.let {
+            try { it.copy(Bitmap.Config.ARGB_8888, false) } catch (_: Exception) { null }
+        }
+
+        worker.execute {
+            val result = KeypadDetector.detectKeypad(
+                screenshot = screenshotCopy,
+                boardBounds = sol.bounds,
+                neededDigits = neededDigits,
+                maxDigit = n,
+                settings = settings,
+                screenW = screen.width,
+                screenH = screen.height,
+                ignorePackage = packageName
+            )
+            screenshotCopy?.recycle()
+
+            mainHandler.post {
+                isLocatingKeypad = false
+                if (activeSolution == null) {
+                    updateAutoFillButtonState(isFilling = false, visible = false)
+                    return@post
+                }
+                if (result.buttons.isNotEmpty()) {
+                    cachedKeypad = result.buttons
+                    cachedKeypadKey = key
+                }
+                val missingButtons = neededDigits.filter { it !in result.buttons }.sorted()
+                if (missingButtons.isEmpty()) {
+                    setStatus("Found keypad (${result.source}) • Starting Auto-Fill…")
+                    runAutoFillWithButtons(service, sol, missingCells, result.buttons)
+                } else if (result.buttons.isNotEmpty()) {
+                    // Fill every cell whose button IS found, and clearly warn about missing digits
+                    val playable = missingCells.filter { it.third in result.buttons }
+                    Toast.makeText(
+                        this@OverlayService,
+                        "Couldn't find button(s): ${missingButtons.joinToString(", ")}. Filling remaining cells.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    runAutoFillWithButtons(service, sol, playable, result.buttons)
+                } else {
+                    updateAutoFillButtonState(isFilling = false, visible = true)
+                    val tip = if (settings.geminiApiKey.isEmpty()) {
+                        "Add a Gemini API key for custom keypad detection."
+                    } else {
+                        "Make sure digits 1..$n are visible below the board."
+                    }
+                    setStatus("⚠ Keypad buttons not found. $tip")
+                }
+            }
+        }
+    }
+
+    private fun runAutoFillWithButtons(
+        service: SudokuAutoFillService,
+        sol: OverlaySolution,
+        cellsToFill: List<Triple<Int, Int, Int>>,
+        buttons: Map<Int, PointF>
+    ) {
+        val n = sol.layout.size
+        val cw = sol.bounds.width() / n.toFloat()
+        val ch = sol.bounds.height() / n.toFloat()
+
+        val steps = cellsToFill.mapNotNull { (r, c, digit) ->
+            val btnPt = buttons[digit] ?: return@mapNotNull null
+            val cellPt = PointF(sol.bounds.left + (c + 0.5f) * cw, sol.bounds.top + (r + 0.5f) * ch)
+            cellPt to btnPt
+        }
+
+        // Move floating bar cleanly above the board so it never intercepts a cell or keypad tap
+        ensureBubbleAboveBoard(sol.bounds.top)
+        updateAutoFillButtonState(isFilling = true, visible = true)
+
+        service.startAutoFill(
+            steps = steps,
+            cellDelayMs = settings.autoFillDelayMs.toLong(),
+            onProgress = { done, total ->
+                setStatus("Auto-filling $done/$total… (tap Stop anytime)")
+            },
+            onFinished = { completed, _, message ->
+                updateAutoFillButtonState(isFilling = false, visible = activeSolution != null)
+                setStatus(if (completed) "✓ $message" else "⚠ $message")
+            }
+        )
+    }
+
+    private fun ensureBubbleAboveBoard(boardTop: Float) {
+        val params = bubbleParams ?: return
+        val root = bubbleRoot ?: return
+        val barH = root.height.takeIf { it > 0 } ?: ScreenUtils.dpToPx(this, 78f)
+        val safeBottom = params.y + barH
+        if (safeBottom > boardTop - 8f) {
+            val targetY = (boardTop - barH - ScreenUtils.dpToPx(this, 8f))
+                .toInt()
+                .coerceAtLeast(ScreenUtils.dpToPx(this, 36f))
+            params.y = targetY
+            try {
+                windowManager.updateViewLayout(root, params)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun cancelAutoFillIfRunning() {
+        SudokuAutoFillService.instance?.let { svc ->
+            if (svc.isFilling) svc.cancelAutoFill()
+        }
+        updateAutoFillButtonState(isFilling = false, visible = activeSolution != null)
+    }
+
+    private fun updateAutoFillButtonState(
+        isFilling: Boolean,
+        visible: Boolean,
+        label: String? = null
+    ) {
+        val btn = btnAutoFill ?: return
+        btn.visibility = if (visible) View.VISIBLE else View.GONE
+        if (isFilling) {
+            btn.text = label ?: "Stop"
+            btn.setTextColor(Color.parseColor("#FB7185"))
+        } else {
+            btn.text = label ?: "Auto-Fill"
+            btn.setTextColor(Color.parseColor("#34D399"))
+        }
+    }
+
+    private fun keypadCacheKey(bounds: RectF, layout: SudokuLayout): String =
+        "${bounds.left.toInt()}_${bounds.top.toInt()}_${bounds.right.toInt()}_${bounds.bottom.toInt()}_${layout.boxRows}x${layout.boxCols}"
 
     private fun triggerHint() {
         val current = activeSolution
@@ -475,41 +783,6 @@ class OverlayService : Service() {
         }
     }
 
-    private fun captureScreenFrame(): Bitmap? {
-        return try {
-            createOrResizeVirtualDisplay()
-            val reader = imageReader ?: return null
-            reader.acquireLatestImage()?.close()
-            Thread.sleep(50)
-            var image = reader.acquireLatestImage()
-            if (image == null) {
-                Thread.sleep(90)
-                image = reader.acquireLatestImage()
-            }
-            if (image == null) return null
-
-            val plane = image.planes[0]
-            val buffer = plane.buffer
-            val pixelStride = plane.pixelStride
-            val rowStride = plane.rowStride
-            val rowPadding = rowStride - pixelStride * captureWidth
-
-            val padded = Bitmap.createBitmap(
-                captureWidth + rowPadding / pixelStride,
-                captureHeight,
-                Bitmap.Config.ARGB_8888
-            )
-            padded.copyPixelsFromBuffer(buffer)
-            image.close()
-
-            val cropped = Bitmap.createBitmap(padded, 0, 0, captureWidth, captureHeight)
-            if (cropped !== padded) padded.recycle()
-            cropped
-        } catch (_: Exception) {
-            null
-        }
-    }
-
     private fun showSolutionOverlay(sol: OverlaySolution) {
         activeSolution = sol
         if (solutionView == null) {
@@ -542,16 +815,19 @@ class OverlayService : Service() {
         applyOverlayStyle()
         solutionView?.visibility = View.VISIBLE
         solutionView?.solution = sol
+        updateAutoFillButtonState(isFilling = false, visible = true)
     }
 
     private fun clearSolutionOverlay() {
         activeSolution = null
         solutionView?.solution = null
         solutionView?.visibility = View.GONE
+        updateAutoFillButtonState(isFilling = false, visible = false)
     }
 
     private fun showAdjustOverlay() {
         if (adjustView != null) return
+        cancelAutoFillIfRunning()
         val screen = ScreenUtils.getRealScreenSize(this)
         val initial = settings.manualBounds
             ?: lastBounds
@@ -575,6 +851,8 @@ class OverlayService : Service() {
                 forcedLayout = chosenLayout
                 if (chosenLayout != null) lastLayout = chosenLayout
                 lastBounds = RectF(rect)
+                cachedKeypad = emptyMap()
+                cachedKeypadKey = ""
                 removeAdjustOverlay()
                 bubbleRoot?.visibility = View.VISIBLE
                 val label = chosenLayout?.shortLabel ?: "Auto"
@@ -584,6 +862,8 @@ class OverlayService : Service() {
             onResetAuto = {
                 settings.manualBounds = null
                 forcedLayout = null
+                cachedKeypad = emptyMap()
+                cachedKeypadKey = ""
                 removeAdjustOverlay()
                 bubbleRoot?.visibility = View.VISIBLE
                 setStatus("Auto-detect reset! Solving…")
@@ -622,6 +902,7 @@ class OverlayService : Service() {
 
     private fun showEditOverlay() {
         if (editView != null) return
+        cancelAutoFillIfRunning()
         bubbleRoot?.visibility = View.INVISIBLE
 
         val view = EditGridOverlayView(
@@ -650,7 +931,7 @@ class OverlayService : Service() {
                         layout = chosenLayout
                     )
                     showSolutionOverlay(sol)
-                    setStatus("✓ Solved ${chosenLayout.shortLabel} in ${outcome.elapsedMs}ms!")
+                    setStatus("✓ Solved ${chosenLayout.shortLabel} in ${outcome.elapsedMs}ms! (tap Auto-Fill)")
                 } else {
                     Toast.makeText(
                         this,
@@ -697,12 +978,15 @@ class OverlayService : Service() {
 
     override fun onDestroy() {
         isRunning = false
+        cancelAutoFillIfRunning()
         removeAdjustOverlay()
         removeEditOverlay()
         solutionView?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
         solutionView = null
         bubbleRoot?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
         bubbleRoot = null
+        lastCleanScreenshot?.let { if (!it.isRecycled) it.recycle() }
+        lastCleanScreenshot = null
         releaseProjection()
         worker.shutdownNow()
         super.onDestroy()

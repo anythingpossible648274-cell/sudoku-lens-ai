@@ -79,6 +79,11 @@ class AppSettings(context: Context) {
         get() = prefs.getFloat(KEY_FONT_SCALE, 1.0f).coerceIn(0.7f, 1.25f)
         set(value) = prefs.edit().putFloat(KEY_FONT_SCALE, value.coerceIn(0.7f, 1.25f)).apply()
 
+    /** Auto-fill delay between cells in ms (90 = Fast, 150 = Normal, 260 = Safe) */
+    var autoFillDelayMs: Int
+        get() = prefs.getInt(KEY_AUTO_FILL_DELAY, 150).coerceIn(60, 500)
+        set(value) = prefs.edit().putInt(KEY_AUTO_FILL_DELAY, value.coerceIn(60, 500)).apply()
+
     /** Optional user-calibrated manual grid box (in screen coordinates) */
     var manualBounds: RectF?
         get() {
@@ -187,6 +192,7 @@ class AppSettings(context: Context) {
         private const val KEY_ACCENT_COLOR = "accent_color"
         private const val KEY_SHOW_BADGES = "show_badges"
         private const val KEY_FONT_SCALE = "font_scale"
+        private const val KEY_AUTO_FILL_DELAY = "auto_fill_delay_ms"
 
         private const val KEY_HAS_MANUAL_BOUNDS = "has_manual_bounds"
         private const val KEY_MB_LEFT = "mb_left"

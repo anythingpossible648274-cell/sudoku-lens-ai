@@ -215,6 +215,52 @@
                     android:textAllCaps="false"
                     android:textSize="12sp" />
             </LinearLayout>
+
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:layout_marginTop="10dp"
+                android:layout_marginBottom="10dp"
+                android:background="@color/stroke_subtle" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:id="@+id/tvAccessPermStatus"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Auto-Fill Permission (Accessibility)"
+                        android:textColor="@color/text_primary"
+                        android:textSize="13sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Optional: lets Auto-Fill tap cells &amp; bottom numbers"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="11sp" />
+                </LinearLayout>
+
+                <Button
+                    android:id="@+id/btnGrantAccess"
+                    style="@style/Widget.Material3.Button.TonalButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="36dp"
+                    android:text="Allow"
+                    android:textAllCaps="false"
+                    android:textSize="12sp" />
+            </LinearLayout>
         </LinearLayout>
 
         <!-- AI Vision / Reader Mode -->
@@ -384,6 +430,50 @@
                 android:layout_height="wrap_content"
                 android:max="55"
                 android:progress="30" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:text="Auto-Fill Speed"
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp" />
+
+            <RadioGroup
+                android:id="@+id/rgFillSpeed"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:orientation="horizontal">
+
+                <RadioButton
+                    android:id="@+id/rbSpeedFast"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Fast"
+                    android:textColor="@color/text_primary"
+                    android:textSize="12sp" />
+
+                <RadioButton
+                    android:id="@+id/rbSpeedNormal"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:checked="true"
+                    android:text="Normal"
+                    android:textColor="@color/text_primary"
+                    android:textSize="12sp" />
+
+                <RadioButton
+                    android:id="@+id/rbSpeedSafe"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Safe"
+                    android:textColor="@color/text_primary"
+                    android:textSize="12sp" />
+            </RadioGroup>
         </LinearLayout>
 
         <!-- Live Server / Remote Config -->
@@ -507,7 +597,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
                 android:lineSpacingExtra="4dp"
-                android:text="1. Allow 'Display Over Other Apps'.\n2. Tap 'Start Floating Overlay' and accept Screen Capture once.\n3. Open ANY Sudoku game app on your phone.\n4. Tap the floating glowing icon → hit 'Solve'.\n5. Solved numbers appear RIGHT ON SCREEN — tap through them to play!\n6. Use 'Hint' for 1 cell at a time, 'Align' to lock tricky borders, or 'Edit' if a digit is misread."
+                android:text="1. Allow 'Display Over Other Apps' (and optionally 'Auto-Fill Permission' in Accessibility).\n2. Tap 'Start Floating Overlay' and accept Screen Capture once.\n3. Open ANY Sudoku board (2×2, 2×3, 3×2, 3×3, 4×3, 4×4).\n4. Tap the floating glowing icon → hit 'Solve'.\n5. Solved numbers appear on screen — tap 'Auto-Fill' to automatically enter them (or tap 'Stop' anytime).\n6. Use 'Hint' for 1 cell at a time, 'Align' to lock borders, or 'Edit' to fix a digit."
                 android:textColor="@color/text_secondary"
                 android:textSize="12sp" />
         </LinearLayout>

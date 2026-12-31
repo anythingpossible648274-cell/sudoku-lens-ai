@@ -1,6 +1,7 @@
 package com.sudokulens.ai.vision
 
 import android.graphics.Bitmap
+import android.graphics.PointF
 import android.graphics.RectF
 import com.sudokulens.ai.data.AppSettings
 import com.sudokulens.ai.model.DetectedBoard
@@ -236,6 +237,112 @@ object GeminiVisionReader {
                 forcedLayout = forcedLayout,
                 sourceLabel = "Custom Server AI"
             )
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Uses Gemini Vision AI to locate the exact center coordinates of every digit button
+     * (1..[maxDigit]) inside [bottomCrop] (the cropped screen area strictly below the Sudoku board).
+     */
+    fun locateKeypadButtons(
+        bottomCrop: Bitmap,
+        cropTop: Int,
+        maxDigit: Int,
+        settings: AppSettings
+    ): Result<Map<Int, PointF>> {
+        val apiKey = settings.geminiApiKey
+        if (apiKey.isEmpty()) {
+            return Result.failure(IllegalStateException("Gemini API key is not set."))
+        }
+        val base64 = ScreenUtils.encodeBitmapToJpegBase64(bottomCrop, maxDim = 960, quality = 85)
+        val prompt = """
+            This image is the bottom control area below a Sudoku board containing number input buttons 1..$maxDigit.
+            Return ONLY valid JSON with NO markdown formatting:
+            {
+              "buttons": {
+                "1": {"x": 330, "y": 500},
+                "2": {"x": 500, "y": 500}
+              }
+            }
+            Rules:
+            - Locate every visible clickable digit button for 1 through $maxDigit (do NOT include Undo/Clear/Erase/Pencil/ads or tiny remaining-count badges).
+            - Return the exact center of each button normalized from 0 to 1000 relative to THIS image's width (x) and height (y).
+            - For 12x12/16x16 grids using letters, map A=10, B=11, C=12, D=13, E=14, F=15, G=16 as the JSON key.
+        """.trimIndent()
+
+        val candidates = buildCandidateModels(settings.geminiModel, apiKey)
+        var lastError = "Could not locate keypad buttons."
+
+        for (model in candidates) {
+            val attempt = callGeminiGenerateContent(
+                apiKey = apiKey,
+                model = model,
+                promptText = prompt,
+                base64Jpeg = base64,
+                useJsonConfig = true
+            )
+            val resolved = if (attempt.isFailure && attempt.exceptionOrNull()?.message.isConfigRejection()) {
+                callGeminiGenerateContent(apiKey, model, prompt, base64, useJsonConfig = false)
+            } else {
+                attempt
+            }
+            if (resolved.isSuccess) {
+                val parsed = parseKeypadJson(resolved.getOrThrow(), bottomCrop.width, bottomCrop.height, cropTop, maxDigit)
+                if (parsed.isSuccess) return parsed
+                lastError = parsed.exceptionOrNull()?.message ?: lastError
+                continue
+            }
+            val err = resolved.exceptionOrNull()?.message ?: "Gemini keypad error"
+            lastError = err
+            if (err.isAuthError() || !err.isModelUnavailableError()) {
+                return Result.failure(RuntimeException(err))
+            }
+        }
+        return Result.failure(RuntimeException(lastError))
+    }
+
+    private fun parseKeypadJson(
+        rawText: String,
+        cropW: Int,
+        cropH: Int,
+        cropTop: Int,
+        maxDigit: Int
+    ): Result<Map<Int, PointF>> {
+        return try {
+            val cleaned = rawText
+                .replace("```json", "", ignoreCase = true)
+                .replace("```", "")
+                .trim()
+            val startIdx = cleaned.indexOf('{')
+            val endIdx = cleaned.lastIndexOf('}')
+            if (startIdx == -1 || endIdx <= startIdx) {
+                return Result.failure(IllegalStateException("AI did not return valid keypad JSON."))
+            }
+            val root = JSONObject(cleaned.substring(startIdx, endIdx + 1))
+            val buttonsObj = root.optJSONObject("buttons")
+                ?: return Result.failure(IllegalStateException("Missing 'buttons' object in AI keypad response."))
+            val result = mutableMapOf<Int, PointF>()
+            val keys = buttonsObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val digit = SudokuLayout.parseSymbol(k, maxDigit)
+                if (digit !in 1..maxDigit) continue
+                val pt = buttonsObj.optJSONObject(k) ?: continue
+                val nx = pt.optDouble("x", -1.0)
+                val ny = pt.optDouble("y", -1.0)
+                if (nx in 0.0..1000.0 && ny in 0.0..1000.0) {
+                    val sx = (nx / 1000.0 * cropW).toFloat()
+                    val sy = cropTop + (ny / 1000.0 * cropH).toFloat()
+                    result[digit] = PointF(sx, sy)
+                }
+            }
+            if (result.isEmpty()) {
+                Result.failure(IllegalStateException("No keypad buttons found by AI."))
+            } else {
+                Result.success(result)
+            }
         } catch (e: Exception) {
             Result.failure(e)
         }

@@ -19,6 +19,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.sudokulens.ai.R
+import com.sudokulens.ai.automation.SudokuAutoFillService
 import com.sudokulens.ai.data.AppSettings
 import com.sudokulens.ai.databinding.ActivityMainBinding
 import com.sudokulens.ai.model.ReaderMode
@@ -101,6 +102,12 @@ class MainActivity : AppCompatActivity() {
         val progress = ((settings.fontScale - 0.7f) * 100f).roundToInt().coerceIn(0, 55)
         binding.sbFontScale.progress = progress
         binding.tvFontScaleLabel.text = "Number size: ${(settings.fontScale * 100).roundToInt()}%"
+
+        when {
+            settings.autoFillDelayMs <= 110 -> binding.rbSpeedFast.isChecked = true
+            settings.autoFillDelayMs >= 220 -> binding.rbSpeedSafe.isChecked = true
+            else -> binding.rbSpeedNormal.isChecked = true
+        }
     }
 
     private fun setupListeners() {
@@ -127,6 +134,19 @@ class MainActivity : AppCompatActivity() {
                 }
             } else {
                 Toast.makeText(this, "Not required on this Android version.", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        binding.btnGrantAccess.setOnClickListener {
+            if (SudokuAutoFillService.isEnabled(this)) {
+                Toast.makeText(this, "Auto-Fill Accessibility service is already enabled!", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(
+                    this,
+                    "Enable 'Sudoku Lens AI Auto-Fill' in Accessibility settings",
+                    Toast.LENGTH_LONG
+                ).show()
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             }
         }
 
@@ -187,6 +207,14 @@ class MainActivity : AppCompatActivity() {
             override fun onStartTrackingTouch(seekBar: SeekBar?) {}
             override fun onStopTrackingTouch(seekBar: SeekBar?) {}
         })
+
+        binding.rgFillSpeed.setOnCheckedChangeListener { _, checkedId ->
+            settings.autoFillDelayMs = when (checkedId) {
+                R.id.rbSpeedFast -> 90
+                R.id.rbSpeedSafe -> 260
+                else -> 150
+            }
+        }
 
         binding.btnSaveSettings.setOnClickListener {
             saveFormToSettings()
@@ -270,6 +298,17 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.getColor(this, if (notifOk) R.color.accent_emerald else R.color.text_primary)
         )
         binding.btnGrantNotif.text = if (notifOk) "Done" else "Allow"
+
+        val accessOk = SudokuAutoFillService.isEnabled(this)
+        binding.tvAccessPermStatus.text = if (accessOk) {
+            "✓ Auto-Fill Permission (Accessibility)"
+        } else {
+            "Auto-Fill Permission (Accessibility)"
+        }
+        binding.tvAccessPermStatus.setTextColor(
+            ContextCompat.getColor(this, if (accessOk) R.color.accent_emerald else R.color.text_primary)
+        )
+        binding.btnGrantAccess.text = if (accessOk) "Done" else "Allow"
 
         if (OverlayService.isRunning) {
             binding.tvServiceState.text = "● Floating Overlay is ACTIVE"
