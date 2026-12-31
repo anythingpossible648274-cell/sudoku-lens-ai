@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Sudoku Lens AI</string>
+    <string name="notif_channel_name">Floating Solver Overlay</string>
+    <string name="notif_channel_desc">Keeps the floating Sudoku solver button active on screen</string>
+</resources>
