@@ -434,7 +434,7 @@ class OverlayService : Service() {
                     }
                 }
             }
-        }, 170L)
+        }, 260L)
     }
 
     private fun triggerHint() {
@@ -470,6 +470,9 @@ class OverlayService : Service() {
         return try {
             createOrResizeVirtualDisplay()
             val reader = imageReader ?: return null
+            // Drain any stale pre-hide frame sitting in the buffer
+            reader.acquireLatestImage()?.close()
+            Thread.sleep(50)
             var image = reader.acquireLatestImage()
             if (image == null) {
                 Thread.sleep(90)

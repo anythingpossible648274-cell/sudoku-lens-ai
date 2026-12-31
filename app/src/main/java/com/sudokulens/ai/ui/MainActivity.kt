@@ -199,11 +199,10 @@ class MainActivity : AppCompatActivity() {
             binding.tvAiStatus.visibility = View.VISIBLE
             binding.tvAiStatus.setTextColor(ContextCompat.getColor(this, R.color.accent_cyan))
             binding.tvAiStatus.text = "Testing Gemini API connection…"
-            val key = settings.geminiApiKey
-            val model = settings.geminiModel
             ioExecutor.execute {
-                val res = GeminiVisionReader.testGeminiConnection(key, model)
+                val res = GeminiVisionReader.testGeminiConnection(settings)
                 runOnUiThread {
+                    binding.etGeminiModel.setText(settings.geminiModel)
                     if (res.isSuccess) {
                         binding.tvAiStatus.setTextColor(ContextCompat.getColor(this, R.color.accent_emerald))
                         binding.tvAiStatus.text = "✓ ${res.getOrThrow()}"

@@ -12,19 +12,32 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.sudokulens.ai.model.DetectedBoard
+import com.sudokulens.ai.solver.SudokuSolver
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.roundToInt
 
 /**
- * Offline on-device Sudoku board reader using GridDetector + Google ML Kit Text Recognition.
- * Works completely without internet or an API key.
+ * Upgraded offline on-device Sudoku board reader:
+ * 1) GridDetector locates the 9x9 board.
+ * 2) Per-cell local background removal + Otsu binarization handles dark mode, light mode,
+ *    and blue/tinted highlighted cells cleanly.
+ * 3) Isolated 128x128 centered glyph OCR on every ink cell cross-checked with full-grid OCR.
+ * 4) DigitVerifier (topological holes + stroke geometry) fixes 6<->9, 5<->7, 8, and 1<->7.
+ * 5) Conflict-aware auto-repair tries plausible confusion swaps if duplicates remain.
  */
 object MlKitBoardReader {
 
     private val recognizer by lazy {
         TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     }
+
+    private data class CellGlyph(
+        val bitmap128: Bitmap,
+        val binary: Array<BooleanArray>,
+        val features: DigitVerifier.GlyphFeatures?
+    )
 
     fun readBoard(fullScreenshot: Bitmap, overrideBounds: RectF? = null): Result<DetectedBoard> {
         return try {
@@ -39,32 +52,87 @@ object MlKitBoardReader {
             val b = bounds.bottom.roundToInt().coerceIn(t + 10, fullScreenshot.height)
 
             val crop = Bitmap.createBitmap(fullScreenshot, l, t, r - l, b - t)
-            // Prepare a crisp high-contrast version normalized to light background / dark digits
-            val prepared = normalizeForOcr(crop)
-            val image = InputImage.fromBitmap(prepared, 0)
+            val cellW = crop.width / 9f
+            val cellH = crop.height / 9f
 
-            val result = Tasks.await(recognizer.process(image), 10, TimeUnit.SECONDS)
+            // Pass 1: Full-grid OCR (normalized light background / dark ink)
+            val fullGrid = runFullGridPass(crop, cellW, cellH)
 
-            val grid = Array(9) { IntArray(9) }
-            val cellW = prepared.width / 9f
-            val cellH = prepared.height / 9f
+            // Pass 2: Extract clean isolated binary glyph for every non-empty cell
+            val finalGrid = Array(9) { IntArray(9) }
+            val cellFeatures = Array(9) { arrayOfNulls<DigitVerifier.GlyphFeatures>(9) }
+            val perCellReads = Array(9) { IntArray(9) }
 
-            // Map every recognized symbol/element center to its Sudoku (row, col)
+            for (row in 0 until 9) {
+                for (col in 0 until 9) {
+                    val glyph = extractCleanCellGlyph(crop, row, col, cellW, cellH)
+                    if (glyph == null) {
+                        // Cell has no digit ink — ignore stray noise from full-grid pass
+                        finalGrid[row][col] = 0
+                        continue
+                    }
+                    cellFeatures[row][col] = glyph.features
+                    val cellDigit = recognizeIsolatedDigit(glyph.bitmap128)
+                    glyph.bitmap128.recycle()
+                    perCellReads[row][col] = cellDigit
+
+                    val fullDigit = fullGrid[row][col]
+                    val candidates = buildList {
+                        if (cellDigit in 1..9) add(cellDigit)
+                        if (fullDigit in 1..9) add(fullDigit)
+                    }
+
+                    finalGrid[row][col] = when {
+                        candidates.isEmpty() -> 0
+                        candidates.size == 1 -> DigitVerifier.verifyDigit(candidates[0], glyph.features)
+                        candidates[0] == candidates[1] -> DigitVerifier.verifyDigit(candidates[0], glyph.features)
+                        else -> DigitVerifier.pickBest(candidates, glyph.features)
+                    }
+                }
+            }
+
+            crop.recycle()
+
+            // Pass 3: Conflict-aware auto-repair for any remaining 6<->9, 5<->7, 8, etc. swaps
+            val repairFixes = autoRepairConflicts(finalGrid, cellFeatures, perCellReads, fullGrid)
+            val sourceLabel = if (repairFixes > 0) {
+                "Offline ML Kit (Auto-fixed $repairFixes)"
+            } else {
+                "Offline ML Kit"
+            }
+
+            val board = DetectedBoard(
+                grid = finalGrid,
+                bounds = RectF(l.toFloat(), t.toFloat(), r.toFloat(), b.toFloat()),
+                source = sourceLabel
+            )
+            Result.success(board)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private fun runFullGridPass(crop: Bitmap, cellW: Float, cellH: Float): Array<IntArray> {
+        val grid = Array(9) { IntArray(9) }
+        val prepared = normalizeForOcr(crop)
+        try {
+            val result = Tasks.await(
+                recognizer.process(InputImage.fromBitmap(prepared, 0)),
+                8,
+                TimeUnit.SECONDS
+            )
             for (block in result.textBlocks) {
                 for (line in block.lines) {
                     for (element in line.elements) {
                         val raw = element.text.trim()
                         if (raw.isEmpty()) continue
                         val box = element.boundingBox ?: continue
-
-                        // If ML Kit returned a single character/digit, place it directly
                         if (raw.length == 1) {
                             val digit = mapCharToDigit(raw[0])
                             if (digit in 1..9) {
                                 placeDigit(grid, digit, box.exactCenterX(), box.exactCenterY(), cellW, cellH)
                             }
                         } else {
-                            // Prefer symbol-level bounding boxes when available
                             val symbols = element.symbols
                             if (symbols.isNotEmpty()) {
                                 for (sym in symbols) {
@@ -76,7 +144,6 @@ object MlKitBoardReader {
                                     }
                                 }
                             } else {
-                                // Distribute characters evenly across element width
                                 val charW = box.width().toFloat() / raw.length.toFloat()
                                 raw.forEachIndexed { idx, ch ->
                                     val digit = mapCharToDigit(ch)
@@ -90,23 +157,356 @@ object MlKitBoardReader {
                     }
                 }
             }
-
-            // Secondary pass: inspect any still-empty cells that contain significant ink
-            // (handles thin isolated digits like '1' or '7' that full-page OCR sometimes skips)
-            fillMissedCells(prepared, grid, cellW, cellH)
-
-            crop.recycle()
-            if (prepared !== crop) prepared.recycle()
-
-            val board = DetectedBoard(
-                grid = grid,
-                bounds = RectF(l.toFloat(), t.toFloat(), r.toFloat(), b.toFloat()),
-                source = "Offline ML Kit"
-            )
-            Result.success(board)
-        } catch (e: Exception) {
-            Result.failure(e)
+        } catch (_: Exception) {
+            // Fall through cleanly — isolated per-cell pass still runs on every ink cell
+        } finally {
+            prepared.recycle()
         }
+        return grid
+    }
+
+    private fun recognizeIsolatedDigit(bitmap128: Bitmap): Int {
+        return try {
+            val res = Tasks.await(
+                recognizer.process(InputImage.fromBitmap(bitmap128, 0)),
+                2,
+                TimeUnit.SECONDS
+            )
+            val text = res.text.trim()
+            for (ch in text) {
+                val d = mapCharToDigit(ch)
+                if (d in 1..9) return d
+            }
+            0
+        } catch (_: Exception) {
+            0
+        }
+    }
+
+    /**
+     * Isolates a single Sudoku cell's digit cleanly using:
+     * - generous inset padding to avoid grid borders
+     * - local edge-background luminance estimation (immune to dark mode & blue cell highlights!)
+     * - Otsu thresholding on foreground vs background distance
+     * - border-touching line cleanup
+     * - tight bounding box crop centered inside a 128x128 pure-white canvas
+     */
+    private fun extractCleanCellGlyph(
+        crop: Bitmap,
+        row: Int,
+        col: Int,
+        cellW: Float,
+        cellH: Float
+    ): CellGlyph? {
+        val padX = cellW * 0.12f
+        val padY = cellH * 0.12f
+        val x0 = (col * cellW + padX).roundToInt().coerceIn(0, crop.width - 10)
+        val y0 = (row * cellH + padY).roundToInt().coerceIn(0, crop.height - 10)
+        val x1 = ((col + 1) * cellW - padX).roundToInt().coerceIn(x0 + 10, crop.width)
+        val y1 = ((row + 1) * cellH - padY).roundToInt().coerceIn(y0 + 10, crop.height)
+        val w = x1 - x0
+        val h = y1 - y0
+
+        val pixels = IntArray(w * h)
+        crop.getPixels(pixels, 0, w, x0, y0, w, h)
+
+        val lum = IntArray(w * h)
+        for (i in pixels.indices) {
+            val p = pixels[i]
+            val r = (p shr 16) and 0xFF
+            val g = (p shr 8) and 0xFF
+            val b = p and 0xFF
+            lum[i] = (r * 77 + g * 150 + b * 29) shr 8
+        }
+
+        // Estimate local cell background from the inner border ring pixels (median)
+        val borderSamples = ArrayList<Int>(2 * (w + h))
+        val ring = 2
+        for (x in 0 until w) {
+            borderSamples.add(lum[x])
+            borderSamples.add(lum[(h - 1) * w + x])
+            if (h > 4) {
+                borderSamples.add(lum[w + x])
+                borderSamples.add(lum[(h - 2) * w + x])
+            }
+        }
+        for (y in ring until h - ring) {
+            borderSamples.add(lum[y * w])
+            borderSamples.add(lum[y * w + w - 1])
+        }
+        borderSamples.sort()
+        val bgLum = borderSamples[borderSamples.size / 2]
+
+        // Distance from local cell background handles BOTH white-on-dark and dark-on-light
+        // AND works identically on blue-selected / gray-shaded Sudoku cells!
+        val dist = IntArray(w * h)
+        var maxDist = 0
+        for (i in lum.indices) {
+            val d = abs(lum[i] - bgLum)
+            dist[i] = d
+            if (d > maxDist) maxDist = d
+        }
+
+        // Empty cell check: no significant contrast relative to background
+        if (maxDist < 42) return null
+
+        // Otsu threshold on distance array (clamped so faint shadows never become ink)
+        val threshold = computeOtsuThreshold(dist).coerceIn(32, 130)
+        val rawInk = Array(h) { y ->
+            BooleanArray(w) { x -> dist[y * w + x] >= threshold }
+        }
+
+        // Strip thin or thick glowing border/highlight lines along the outer edges of the cell
+        stripEdgeLineArtifacts(rawInk, w, h)
+
+        // Keep only connected ink components overlapping the central cell region
+        // (eliminates blue 3x3 selection box borders & corner specks completely!)
+        val keepMask = filterCentralComponents(rawInk, w, h)
+
+        var minX = w
+        var maxX = -1
+        var minY = h
+        var maxY = -1
+        var inkCount = 0
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                if (keepMask[y][x]) {
+                    inkCount++
+                    if (x < minX) minX = x
+                    if (x > maxX) maxX = x
+                    if (y < minY) minY = y
+                    if (y > maxY) maxY = y
+                }
+            }
+        }
+
+        val totalArea = (w * h).toFloat()
+        val inkRatio = inkCount / totalArea
+        if (inkCount < 16 || inkRatio < 0.018f || inkRatio > 0.55f) return null
+        if (maxX <= minX || maxY <= minY) return null
+
+        val bw = maxX - minX + 1
+        val bh = maxY - minY + 1
+        // Discard thin leftover horizontal/vertical line slivers
+        if (bh < h * 0.28f || bw < 4) return null
+        if (bw.toFloat() / bh.toFloat() > 1.35f) return null
+
+        val binary = Array(bh) { ry ->
+            BooleanArray(bw) { rx -> keepMask[minY + ry][minX + rx] }
+        }
+        val features = DigitVerifier.extractFeatures(binary)
+
+        // Render clean black-on-white digit centered at ~66% height inside 128x128
+        val glyphBmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+        val outPixels = IntArray(bw * bh)
+        for (y in 0 until bh) {
+            for (x in 0 until bw) {
+                outPixels[y * bw + x] = if (binary[y][x]) Color.BLACK else Color.WHITE
+            }
+        }
+        glyphBmp.setPixels(outPixels, 0, bw, 0, 0, bw, bh)
+
+        val targetSize = 128
+        val maxDigitH = 84f
+        val maxDigitW = 84f
+        val scale = minOf(maxDigitH / bh.toFloat(), maxDigitW / bw.toFloat())
+        val drawW = (bw * scale).roundToInt().coerceAtLeast(1)
+        val drawH = (bh * scale).roundToInt().coerceAtLeast(1)
+        val scaled = Bitmap.createScaledBitmap(glyphBmp, drawW, drawH, true)
+        glyphBmp.recycle()
+
+        val canvasBmp = Bitmap.createBitmap(targetSize, targetSize, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(canvasBmp)
+        canvas.drawColor(Color.WHITE)
+        val dx = (targetSize - drawW) / 2f
+        val dy = (targetSize - drawH) / 2f
+        canvas.drawBitmap(scaled, dx, dy, null)
+        scaled.recycle()
+
+        return CellGlyph(canvasBmp, binary, features)
+    }
+
+    private fun stripEdgeLineArtifacts(ink: Array<BooleanArray>, w: Int, h: Int) {
+        val rowDepth = (h * 0.16f).roundToInt().coerceIn(2, 8)
+        val colDepth = (w * 0.16f).roundToInt().coerceIn(2, 8)
+        for (y in 0 until h) {
+            if (y < rowDepth || y >= h - rowDepth) {
+                val active = ink[y].count { it }
+                if (active > w * 0.50f) {
+                    for (x in 0 until w) ink[y][x] = false
+                }
+            }
+        }
+        for (x in 0 until w) {
+            if (x < colDepth || x >= w - colDepth) {
+                var active = 0
+                for (y in 0 until h) if (ink[y][x]) active++
+                if (active > h * 0.50f) {
+                    for (y in 0 until h) ink[y][x] = false
+                }
+            }
+        }
+    }
+
+    private fun filterCentralComponents(ink: Array<BooleanArray>, w: Int, h: Int): Array<BooleanArray> {
+        val visited = Array(h) { BooleanArray(w) }
+        val keep = Array(h) { BooleanArray(w) }
+        val qx = IntArray(w * h)
+        val qy = IntArray(w * h)
+
+        val cMinX = (w * 0.22f).toInt()
+        val cMaxX = (w * 0.78f).toInt()
+        val cMinY = (h * 0.22f).toInt()
+        val cMaxY = (h * 0.78f).toInt()
+
+        for (sy in 0 until h) {
+            for (sx in 0 until w) {
+                if (!ink[sy][sx] || visited[sy][sx]) continue
+                var head = 0
+                var tail = 0
+                var minX = sx; var maxX = sx; var minY = sy; var maxY = sy
+                var touchesCenter = false
+                visited[sy][sx] = true
+                qx[tail] = sx; qy[tail] = sy; tail++
+
+                while (head < tail) {
+                    val x = qx[head]; val y = qy[head]; head++
+                    if (x < minX) minX = x
+                    if (x > maxX) maxX = x
+                    if (y < minY) minY = y
+                    if (y > maxY) maxY = y
+                    if (x in cMinX..cMaxX && y in cMinY..cMaxY) touchesCenter = true
+                    for (dy in -1..1) {
+                        for (dx in -1..1) {
+                            val nx = x + dx; val ny = y + dy
+                            if (nx in 0 until w && ny in 0 until h && ink[ny][nx] && !visited[ny][nx]) {
+                                visited[ny][nx] = true
+                                qx[tail] = nx; qy[tail] = ny; tail++
+                            }
+                        }
+                    }
+                }
+
+                val compW = maxX - minX + 1
+                val compH = maxY - minY + 1
+                val isThinEdgeBar = (compW > w * 0.75f && compH < h * 0.24f) ||
+                    (compH > h * 0.75f && compW < w * 0.24f)
+                if (touchesCenter && tail >= 8 && !isThinEdgeBar) {
+                    for (i in 0 until tail) {
+                        keep[qy[i]][qx[i]] = true
+                    }
+                }
+            }
+        }
+        return keep
+    }
+
+    private fun computeOtsuThreshold(values: IntArray): Int {
+        val hist = IntArray(256)
+        for (v in values) hist[v.coerceIn(0, 255)]++
+        val total = values.size.toDouble()
+        var sum = 0.0
+        for (i in 0..255) sum += i * hist[i].toDouble()
+
+        var sumB = 0.0
+        var wB = 0.0
+        var maxVar = -1.0
+        var bestT = 60
+
+        for (t in 0..255) {
+            wB += hist[t]
+            if (wB == 0.0) continue
+            val wF = total - wB
+            if (wF == 0.0) break
+            sumB += t * hist[t].toDouble()
+            val mB = sumB / wB
+            val mF = (sum - sumB) / wF
+            val between = wB * wF * (mB - mF) * (mB - mF)
+            if (between > maxVar) {
+                maxVar = between
+                bestT = t
+            }
+        }
+        return bestT
+    }
+
+    /**
+     * When SudokuSolver detects duplicate digits after OCR + DigitVerifier, tries minimal
+     * 1-cell or 2-cell confusion swaps (prioritizing 6<->9, 5<->7, 8<->6/9/3, and the
+     * alternate OCR pass reading) on conflicting cells only.
+     * Mutates [grid] in place only if a valid, solvable board is found.
+     */
+    private fun autoRepairConflicts(
+        grid: Array<IntArray>,
+        features: Array<Array<DigitVerifier.GlyphFeatures?>>,
+        perCellReads: Array<IntArray>,
+        fullReads: Array<IntArray>
+    ): Int {
+        val initialConflicts = SudokuSolver.findConflicts(grid)
+        if (initialConflicts.isEmpty()) return 0
+        if (initialConflicts.size > 16) return 0
+
+        val conflictList = initialConflicts.toList()
+
+        // Build ranked candidate alternatives per conflicting cell
+        val candidatesMap = mutableMapOf<Pair<Int, Int>, List<Int>>()
+        for (cell in conflictList) {
+            val (r, c) = cell
+            val cur = grid[r][c]
+            val feat = features[r][c]
+            val alts = linkedSetOf<Int>()
+            val a1 = perCellReads[r][c]
+            val a2 = fullReads[r][c]
+            if (a1 in 1..9 && a1 != cur) alts.add(a1)
+            if (a2 in 1..9 && a2 != cur) alts.add(a2)
+            DigitVerifier.getConfusionCandidates(cur, feat).forEach {
+                if (it != cur) alts.add(it)
+            }
+            if (alts.isNotEmpty()) {
+                candidatesMap[cell] = alts.take(3)
+            }
+        }
+
+        // Try 1-cell swap
+        for ((cell, alts) in candidatesMap) {
+            val (r, c) = cell
+            val orig = grid[r][c]
+            for (alt in alts) {
+                grid[r][c] = alt
+                if (SudokuSolver.findConflicts(grid).isEmpty() && SudokuSolver.solve(grid).success) {
+                    return 1
+                }
+            }
+            grid[r][c] = orig
+        }
+
+        // Try 2-cell swap (bounded for instant response)
+        val keys = candidatesMap.keys.toList()
+        if (keys.size <= 10) {
+            for (i in 0 until keys.size) {
+                val (r1, c1) = keys[i]
+                val o1 = grid[r1][c1]
+                val alts1 = candidatesMap[keys[i]] ?: continue
+                for (a1 in alts1) {
+                    grid[r1][c1] = a1
+                    for (j in i + 1 until keys.size) {
+                        val (r2, c2) = keys[j]
+                        val o2 = grid[r2][c2]
+                        val alts2 = candidatesMap[keys[j]] ?: continue
+                        for (a2 in alts2) {
+                            grid[r2][c2] = a2
+                            if (SudokuSolver.findConflicts(grid).isEmpty() && SudokuSolver.solve(grid).success) {
+                                return 2
+                            }
+                        }
+                        grid[r2][c2] = o2
+                    }
+                }
+                grid[r1][c1] = o1
+            }
+        }
+
+        return 0
     }
 
     private fun placeDigit(
@@ -124,77 +524,9 @@ object MlKitBoardReader {
         }
     }
 
-    private fun fillMissedCells(
-        prepared: Bitmap,
-        grid: Array<IntArray>,
-        cellW: Float,
-        cellH: Float
-    ) {
-        var checked = 0
-        for (r in 0 until 9) {
-            for (c in 0 until 9) {
-                if (grid[r][c] != 0 || checked >= 20) continue
-                val padX = cellW * 0.16f
-                val padY = cellH * 0.16f
-                val cl = (c * cellW + padX).roundToInt().coerceIn(0, prepared.width - 8)
-                val ct = (r * cellH + padY).roundToInt().coerceIn(0, prepared.height - 8)
-                val cr = ((c + 1) * cellW - padX).roundToInt().coerceIn(cl + 8, prepared.width)
-                val cb = ((r + 1) * cellH - padY).roundToInt().coerceIn(ct + 8, prepared.height)
-
-                val cw = cr - cl
-                val ch = cb - ct
-                val cellPixels = IntArray(cw * ch)
-                prepared.getPixels(cellPixels, 0, cw, cl, ct, cw, ch)
-
-                var darkCount = 0
-                for (p in cellPixels) {
-                    val lum = ((p shr 16) and 0xFF)
-                    if (lum < 140) darkCount++
-                }
-                val inkRatio = darkCount.toFloat() / cellPixels.size.toFloat()
-                if (inkRatio in 0.035f..0.48f) {
-                    checked++
-                    // Upscale cell with white border so ML Kit loves it
-                    val cellBmp = Bitmap.createBitmap(prepared, cl, ct, cw, ch)
-                    val padded = Bitmap.createBitmap(cw + 40, ch + 40, Bitmap.Config.ARGB_8888)
-                    val canvas = Canvas(padded)
-                    canvas.drawColor(Color.WHITE)
-                    canvas.drawBitmap(cellBmp, 20f, 20f, null)
-                    cellBmp.recycle()
-
-                    val scaled = Bitmap.createScaledBitmap(padded, 140, 140, true)
-                    padded.recycle()
-
-                    try {
-                        val res = Tasks.await(
-                            recognizer.process(InputImage.fromBitmap(scaled, 0)),
-                            2,
-                            TimeUnit.SECONDS
-                        )
-                        val txt = res.text.trim()
-                        val digit = txt.firstOrNull { mapCharToDigit(it) in 1..9 }
-                            ?.let { mapCharToDigit(it) } ?: 0
-                        if (digit in 1..9) {
-                            grid[r][c] = digit
-                        }
-                    } catch (_: Exception) {
-                        // Ignore single-cell timeout
-                    } finally {
-                        scaled.recycle()
-                    }
-                }
-            }
-        }
-    }
-
-    /**
-     * Converts crop to grayscale and auto-inverts dark-mode Sudoku boards so digits are
-     * dark on a bright background (where ML Kit achieves highest accuracy).
-     */
     private fun normalizeForOcr(src: Bitmap): Bitmap {
         val w = src.width
         val h = src.height
-        // Measure average luminance using coarse sampling
         var lumSum = 0L
         var samples = 0
         val step = (w / 24).coerceAtLeast(1)
@@ -223,7 +555,7 @@ object MlKitBoardReader {
             )
             cm.postConcat(inv)
         }
-        val contrast = 1.25f
+        val contrast = 1.4f
         val translate = (-0.5f * contrast + 0.5f) * 255f
         val boost = ColorMatrix(
             floatArrayOf(

@@ -74,7 +74,7 @@ object BoardAnalyzer {
                 val b = res.getOrThrow()
                 val outcome = SudokuSolver.solve(b.grid)
                 if (outcome.success) {
-                    return AnalysisResult(b, outcome, "Solved via Gemini AI (${outcome.elapsedMs}ms)")
+                    return AnalysisResult(b, outcome, "Solved via ${b.source} (${outcome.elapsedMs}ms)")
                 }
                 if (bestBoard == null || b.clueCount > bestBoard.clueCount) {
                     bestBoard = b
@@ -91,12 +91,12 @@ object BoardAnalyzer {
             val b = mlRes.getOrThrow()
             val outcome = SudokuSolver.solve(b.grid)
             if (outcome.success) {
-                val prefix = if (bestBoard != null || lastError.isNotEmpty()) {
-                    "Solved via Offline ML Kit fallback"
+                val label = if (bestBoard != null || lastError.isNotEmpty()) {
+                    "${b.source} fallback"
                 } else {
-                    "Solved via Offline ML Kit"
+                    b.source
                 }
-                return AnalysisResult(b, outcome, "$prefix (${outcome.elapsedMs}ms)")
+                return AnalysisResult(b, outcome, "Solved via $label (${outcome.elapsedMs}ms)")
             }
             if (bestBoard == null) {
                 bestBoard = b

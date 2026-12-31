@@ -28,9 +28,21 @@ class AppSettings(context: Context) {
         set(value) = prefs.edit().putString(KEY_GEMINI_API_KEY, value.trim()).apply()
 
     var geminiModel: String
-        get() = prefs.getString(KEY_GEMINI_MODEL, DEFAULT_GEMINI_MODEL)?.trim()
-            .takeIf { !it.isNullOrEmpty() } ?: DEFAULT_GEMINI_MODEL
-        set(value) = prefs.edit().putString(KEY_GEMINI_MODEL, value.trim()).apply()
+        get() {
+            val raw = prefs.getString(KEY_GEMINI_MODEL, DEFAULT_GEMINI_MODEL)
+                ?.trim()
+                ?.removePrefix("models/")
+                .orEmpty()
+            return if (raw.isEmpty() || raw in RETIRED_GEMINI_MODELS) {
+                DEFAULT_GEMINI_MODEL
+            } else {
+                raw
+            }
+        }
+        set(value) {
+            val cleaned = value.trim().removePrefix("models/").ifEmpty { DEFAULT_GEMINI_MODEL }
+            prefs.edit().putString(KEY_GEMINI_MODEL, cleaned).apply()
+        }
 
     var customEndpointUrl: String
         get() = prefs.getString(KEY_CUSTOM_URL, "")?.trim().orEmpty()
@@ -155,7 +167,14 @@ class AppSettings(context: Context) {
 
     companion object {
         private const val PREFS_NAME = "sudoku_lens_prefs"
-        const val DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+        const val DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+        private val RETIRED_GEMINI_MODELS = setOf(
+            "gemini-2.5-flash",
+            "gemini-1.5-flash",
+            "gemini-1.5-flash-latest",
+            "gemini-1.5-pro",
+            "gemini-pro-vision"
+        )
 
         private const val KEY_READER_MODE = "reader_mode"
         private const val KEY_GEMINI_API_KEY = "gemini_api_key"

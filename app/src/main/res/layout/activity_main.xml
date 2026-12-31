@@ -280,7 +280,7 @@
                     android:layout_marginEnd="8dp"
                     android:layout_weight="1"
                     android:background="@color/bg_card_alt"
-                    android:hint="Model (gemini-2.5-flash)"
+                    android:hint="Model (gemini-3.5-flash-lite)"
                     android:paddingStart="12dp"
                     android:paddingEnd="12dp"
                     android:singleLine="true"
