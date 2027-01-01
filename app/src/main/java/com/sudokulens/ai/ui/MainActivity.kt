@@ -111,6 +111,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupListeners() {
+        binding.cardDevInfo.setOnClickListener {
+            try {
+                startActivity(
+                    Intent(Intent.ACTION_VIEW, Uri.parse("https://www.instagram.com/NaahNotMeDude/"))
+                )
+            } catch (_: Exception) {
+                Toast.makeText(this, "Instagram: @NaahNotMeDude", Toast.LENGTH_SHORT).show()
+            }
+        }
+
         binding.btnGrantOverlay.setOnClickListener {
             if (!Settings.canDrawOverlays(this)) {
                 val intent = Intent(

@@ -75,6 +75,7 @@ class OverlayService : Service() {
     private var tvStatus: TextView? = null
     private var btnSolve: TextView? = null
     private var btnAutoFill: TextView? = null
+    private var btnLoop: TextView? = null
     private var btnHint: TextView? = null
     private var btnClear: TextView? = null
 
@@ -98,11 +99,17 @@ class OverlayService : Service() {
     private var isLocatingKeypad = false
     private var isExpanded = false
 
+    // Continuous Solve -> Auto-Fill -> wait 1s loop state
+    @Volatile
+    private var isLooping = false
+    private var loopRound = 0
+    private var pendingLoopRunnable: Runnable? = null
+
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
             mainHandler.post {
+                stopLoop("Screen capture stopped — tap Solve to reconnect")
                 releaseProjection()
-                setStatus("Screen capture stopped — tap Solve to reconnect")
             }
         }
     }
@@ -274,6 +281,7 @@ class OverlayService : Service() {
         tvStatus = view.findViewById(R.id.tvOverlayStatus)
         btnSolve = view.findViewById(R.id.btnSolve)
         btnAutoFill = view.findViewById(R.id.btnAutoFill)
+        btnLoop = view.findViewById(R.id.btnLoop)
         btnHint = view.findViewById(R.id.btnHint)
         btnClear = view.findViewById(R.id.btnClear)
 
@@ -301,17 +309,42 @@ class OverlayService : Service() {
         val collapseTouch = makeDragListener(params, onClick = { setExpanded(false) })
         btnCollapse.setOnTouchListener(collapseTouch)
 
-        btnSolve?.setOnClickListener { triggerSolve(hintOnly = false) }
-        btnAutoFill?.setOnClickListener { triggerAutoFillOrStop() }
-        btnHint?.setOnClickListener { triggerHint() }
-        btnEdit.setOnClickListener { showEditOverlay() }
-        btnAlign.setOnClickListener { showAdjustOverlay() }
+        btnSolve?.setOnClickListener {
+            if (isLooping) stopLoop()
+            triggerSolve(hintOnly = false, fromLoop = false)
+        }
+        btnAutoFill?.setOnClickListener {
+            if (isLooping) {
+                stopLoop("Loop stopped")
+            } else {
+                triggerAutoFillOrStop(fromLoop = false)
+            }
+        }
+        btnLoop?.setOnClickListener { toggleLoop() }
+        btnHint?.setOnClickListener {
+            if (isLooping) stopLoop()
+            triggerHint()
+        }
+        btnEdit.setOnClickListener {
+            if (isLooping) stopLoop()
+            showEditOverlay()
+        }
+        btnAlign.setOnClickListener {
+            if (isLooping) stopLoop()
+            showAdjustOverlay()
+        }
         btnClear?.setOnClickListener {
+            stopLoop()
             cancelAutoFillIfRunning()
             clearSolutionOverlay()
             setStatus("Overlay cleared")
         }
-        btnClose.setOnClickListener { stopSelf() }
+        btnClose.setOnClickListener {
+            stopLoop()
+            stopSelf()
+        }
+
+        updateLoopButtonState()
 
         windowManager.addView(view, params)
         bubbleRoot = view
@@ -375,19 +408,105 @@ class OverlayService : Service() {
         }
     }
 
-    private fun triggerSolve(hintOnly: Boolean) {
+    private fun toggleLoop() {
+        if (isLooping) {
+            stopLoop("Loop stopped")
+            return
+        }
+
+        if (mediaProjection == null) {
+            setStatus("Requesting screen capture access…")
+            startActivity(CapturePermissionActivity.createIntent(this, autoSolve = false))
+            return
+        }
+
+        if (SudokuAutoFillService.instance == null) {
+            if (!SudokuAutoFillService.isEnabled(this)) {
+                Toast.makeText(
+                    this,
+                    "Enable 'Sudoku Lens AI Auto-Fill' in Accessibility Settings for Loop mode",
+                    Toast.LENGTH_LONG
+                ).show()
+                setStatus("Enable Auto-Fill in Accessibility settings")
+                try {
+                    startActivity(
+                        Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                    )
+                } catch (_: Exception) {
+                }
+            } else {
+                setStatus("Auto-Fill service restarting — toggle it off/on in Accessibility")
+            }
+            return
+        }
+
+        isLooping = true
+        loopRound = 0
+        setExpanded(true)
+        updateLoopButtonState()
+        runNextLoopCycle()
+    }
+
+    private fun stopLoop(statusMessage: String? = null) {
+        isLooping = false
+        pendingLoopRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingLoopRunnable = null
+        cancelAutoFillIfRunning()
+        updateLoopButtonState()
+        if (statusMessage != null) setStatus(statusMessage)
+    }
+
+    private fun runNextLoopCycle() {
+        if (!isLooping) return
+        if (isSolving || isLocatingKeypad) {
+            scheduleNextLoopCycle(LOOP_DELAY_MS, "Loop: waiting for current task…")
+            return
+        }
+        loopRound++
+        // Clear previous overlay so stale digits from the last puzzle never clutter the next round
+        clearSolutionOverlay()
+        triggerSolve(hintOnly = false, fromLoop = true)
+    }
+
+    private fun scheduleNextLoopCycle(delayMs: Long, statusMessage: String) {
+        if (!isLooping) return
+        pendingLoopRunnable?.let { mainHandler.removeCallbacks(it) }
+        setStatus(statusMessage)
+        val r = Runnable {
+            pendingLoopRunnable = null
+            runNextLoopCycle()
+        }
+        pendingLoopRunnable = r
+        mainHandler.postDelayed(r, delayMs)
+    }
+
+    private fun updateLoopButtonState() {
+        val btn = btnLoop ?: return
+        if (isLooping) {
+            btn.text = "■ Stop"
+            btn.setTextColor(Color.parseColor("#FB7185"))
+        } else {
+            btn.text = "↻ Loop"
+            btn.setTextColor(Color.parseColor("#A78BFA"))
+        }
+    }
+
+    private fun triggerSolve(hintOnly: Boolean, fromLoop: Boolean = false) {
         if (isSolving) return
         cancelAutoFillIfRunning()
         if (mediaProjection == null) {
+            if (fromLoop) stopLoop("Screen capture stopped")
             setStatus("Requesting screen capture access…")
-            startActivity(CapturePermissionActivity.createIntent(this, autoSolve = true))
+            startActivity(CapturePermissionActivity.createIntent(this, autoSolve = !fromLoop))
             return
         }
 
         isSolving = true
         setExpanded(true)
         btnSolve?.text = "..."
-        setStatus("Scanning screen…")
+        setStatus(if (fromLoop) "Loop #$loopRound: Scanning…" else "Scanning screen…")
 
         // Ensure virtual display exists on main thread, then drain STALE pre-hide frames
         // BEFORE hiding the floating overlay so we never discard the fresh post-hide frame!
@@ -412,9 +531,14 @@ class OverlayService : Service() {
                     solutionView?.visibility = prevSolutionVisibility
                     isSolving = false
                     btnSolve?.text = "Solve"
-                    setStatus("Capture failed — please tap Solve again")
+                    if (isLooping) {
+                        scheduleNextLoopCycle(LOOP_DELAY_MS, "Loop #$loopRound: capture failed, retry in 1s…")
+                    } else {
+                        setStatus("Capture failed — please tap Solve again")
+                    }
                 } else {
-                    setStatus("Reading Sudoku ($lockLabel • ${settings.readerMode.label.substringBefore(" ")})…")
+                    val prefix = if (isLooping) "Loop #$loopRound: " else ""
+                    setStatus("${prefix}Reading Sudoku ($lockLabel • ${settings.readerMode.label.substringBefore(" ")})…")
                 }
             }
 
@@ -459,18 +583,37 @@ class OverlayService : Service() {
                     }
                     showSolutionOverlay(sol)
                     val missing = sol.missingCellsCount()
-                    setStatus("✓ ${analysis.note} • $missing cells (tap Auto-Fill)")
+                    if (isLooping) {
+                        if (missing == 0) {
+                            scheduleNextLoopCycle(
+                                LOOP_DELAY_MS,
+                                "Loop #$loopRound: board full, checking in 1s…"
+                            )
+                        } else {
+                            setStatus("Loop #$loopRound: solved $missing cells → Auto-Filling…")
+                            triggerAutoFillOrStop(fromLoop = true)
+                        }
+                    } else {
+                        setStatus("✓ ${analysis.note} • $missing cells (tap Auto-Fill)")
+                    }
                 } else {
                     activeSolution = null
                     solutionView?.visibility = View.GONE
                     updateAutoFillButtonState(isFilling = false, visible = false)
-                    setStatus("⚠ ${analysis.note}")
-                    if (board != null && board.clueCount >= board.layout.minClues) {
-                        Toast.makeText(
-                            this@OverlayService,
-                            "Check misread digit or box type in Edit mode",
-                            Toast.LENGTH_SHORT
-                        ).show()
+                    if (isLooping) {
+                        scheduleNextLoopCycle(
+                            LOOP_DELAY_MS,
+                            "Loop #$loopRound: waiting for board… retry in 1s"
+                        )
+                    } else {
+                        setStatus("⚠ ${analysis.note}")
+                        if (board != null && board.clueCount >= board.layout.minClues) {
+                            Toast.makeText(
+                                this@OverlayService,
+                                "Check misread digit or box type in Edit mode",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
                     }
                 }
             }
@@ -550,9 +693,9 @@ class OverlayService : Service() {
         }
     }
 
-    private fun triggerAutoFillOrStop() {
+    private fun triggerAutoFillOrStop(fromLoop: Boolean = false) {
         val service = SudokuAutoFillService.instance
-        if (service != null && service.isFilling) {
+        if (!fromLoop && service != null && service.isFilling) {
             service.cancelAutoFill()
             updateAutoFillButtonState(isFilling = false, visible = activeSolution != null)
             setStatus("Auto-Fill stopped")
@@ -562,11 +705,16 @@ class OverlayService : Service() {
         if (isLocatingKeypad || isSolving) return
         val sol = activeSolution
         if (sol == null) {
-            setStatus("Tap Solve first, then Auto-Fill")
+            if (isLooping) {
+                scheduleNextLoopCycle(LOOP_DELAY_MS, "Loop #$loopRound: waiting for board…")
+            } else {
+                setStatus("Tap Solve first, then Auto-Fill")
+            }
             return
         }
 
         if (service == null) {
+            if (isLooping) stopLoop("Auto-Fill service disconnected")
             if (!SudokuAutoFillService.isEnabled(this)) {
                 Toast.makeText(
                     this,
@@ -600,7 +748,11 @@ class OverlayService : Service() {
             }
         }
         if (missingCells.isEmpty()) {
-            setStatus("Board already complete!")
+            if (isLooping) {
+                scheduleNextLoopCycle(LOOP_DELAY_MS, "Loop #$loopRound: board complete, next in 1s…")
+            } else {
+                setStatus("Board already complete!")
+            }
             return
         }
 
@@ -614,7 +766,7 @@ class OverlayService : Service() {
         }
 
         isLocatingKeypad = true
-        setStatus("Finding bottom number buttons…")
+        setStatus(if (isLooping) "Loop #$loopRound: finding keypad…" else "Finding bottom number buttons…")
         updateAutoFillButtonState(isFilling = false, visible = true, label = "...")
 
         val screen = ScreenUtils.getRealScreenSize(this)
@@ -640,6 +792,9 @@ class OverlayService : Service() {
                 isLocatingKeypad = false
                 if (activeSolution == null) {
                     updateAutoFillButtonState(isFilling = false, visible = false)
+                    if (isLooping) {
+                        scheduleNextLoopCycle(LOOP_DELAY_MS, "Loop #$loopRound: waiting for board…")
+                    }
                     return@post
                 }
                 if (result.buttons.isNotEmpty()) {
@@ -648,25 +803,36 @@ class OverlayService : Service() {
                 }
                 val missingButtons = neededDigits.filter { it !in result.buttons }.sorted()
                 if (missingButtons.isEmpty()) {
-                    setStatus("Found keypad (${result.source}) • Starting Auto-Fill…")
+                    setStatus(
+                        if (isLooping) "Loop #$loopRound: Auto-Filling (${result.source})…"
+                        else "Found keypad (${result.source}) • Starting Auto-Fill…"
+                    )
                     runAutoFillWithButtons(service, sol, missingCells, result.buttons)
                 } else if (result.buttons.isNotEmpty()) {
-                    // Fill every cell whose button IS found, and clearly warn about missing digits
                     val playable = missingCells.filter { it.third in result.buttons }
-                    Toast.makeText(
-                        this@OverlayService,
-                        "Couldn't find button(s): ${missingButtons.joinToString(", ")}. Filling remaining cells.",
-                        Toast.LENGTH_LONG
-                    ).show()
+                    if (!isLooping) {
+                        Toast.makeText(
+                            this@OverlayService,
+                            "Couldn't find button(s): ${missingButtons.joinToString(", ")}. Filling remaining cells.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
                     runAutoFillWithButtons(service, sol, playable, result.buttons)
                 } else {
                     updateAutoFillButtonState(isFilling = false, visible = true)
-                    val tip = if (settings.geminiApiKey.isEmpty()) {
-                        "Add a Gemini API key for custom keypad detection."
+                    if (isLooping) {
+                        scheduleNextLoopCycle(
+                            LOOP_DELAY_MS,
+                            "Loop #$loopRound: keypad not found, retry in 1s…"
+                        )
                     } else {
-                        "Make sure digits 1..$n are visible below the board."
+                        val tip = if (settings.geminiApiKey.isEmpty()) {
+                            "Add a Gemini API key for custom keypad detection."
+                        } else {
+                            "Make sure digits 1..$n are visible below the board."
+                        }
+                        setStatus("⚠ Keypad buttons not found. $tip")
                     }
-                    setStatus("⚠ Keypad buttons not found. $tip")
                 }
             }
         }
@@ -696,11 +862,26 @@ class OverlayService : Service() {
             steps = steps,
             cellDelayMs = settings.autoFillDelayMs.toLong(),
             onProgress = { done, total ->
-                setStatus("Auto-filling $done/$total… (tap Stop anytime)")
+                val prefix = if (isLooping) "Loop #$loopRound: " else "Auto-filling "
+                setStatus("$prefix$done/$total… (tap Stop anytime)")
             },
-            onFinished = { completed, _, message ->
+            onFinished = { completed, filled, message ->
                 updateAutoFillButtonState(isFilling = false, visible = activeSolution != null)
-                setStatus(if (completed) "✓ $message" else "⚠ $message")
+                if (isLooping) {
+                    if (completed) {
+                        scheduleNextLoopCycle(
+                            LOOP_DELAY_MS,
+                            "✓ Loop #$loopRound done ($filled)! Next solve in 1s…"
+                        )
+                    } else {
+                        scheduleNextLoopCycle(
+                            LOOP_DELAY_MS,
+                            "Loop #$loopRound interrupted ($filled), retry in 1s…"
+                        )
+                    }
+                } else {
+                    setStatus(if (completed) "✓ $message" else "⚠ $message")
+                }
             }
         )
     }
@@ -978,6 +1159,7 @@ class OverlayService : Service() {
 
     override fun onDestroy() {
         isRunning = false
+        stopLoop()
         cancelAutoFillIfRunning()
         removeAdjustOverlay()
         removeEditOverlay()
@@ -995,6 +1177,7 @@ class OverlayService : Service() {
     companion object {
         private const val CHANNEL_ID = "sudoku_lens_overlay"
         private const val NOTIF_ID = 4201
+        private const val LOOP_DELAY_MS = 1000L
 
         const val ACTION_START = "com.sudokulens.ai.ACTION_START"
         const val ACTION_STOP = "com.sudokulens.ai.ACTION_STOP"
